@@ -9,7 +9,7 @@
 #   stdin     read events from standard input (for testing and backfills)
 #
 # Detection runs in-process. Findings are written to the journal and emailed
-# through the Brevo API (same transport as uu-brevo-notify, own message format).
+# through the Brevo transactional API.
 #
 # Usage:
 #   authwatch.sh [options]
@@ -472,7 +472,7 @@ emit_record() {
 }
 
 # ---------------------------------------------------------------------------
-# Alert delivery (Brevo API, same transport as uu-brevo-notify)
+# Alert delivery (Brevo transactional API)
 # ---------------------------------------------------------------------------
 
 log_alert() {
@@ -988,21 +988,23 @@ read_lines() {
     return 0
 }
 
-# Print the journald units that exist on this host.
+# Print the journald units that exist on this host. Parses LoadState=
+# instead of using --value, which systemd 219 (RHEL/CentOS 7) lacks.
 journal_units() {
-    local unit
+    local unit state
 
     command -v systemctl >/dev/null 2>&1 || return 0
 
     for unit in ssh.service sshd.service systemd-logind.service; do
-        if [[ $(systemctl show -p LoadState --value "$unit" 2>/dev/null) == loaded ]]; then
+        state=$(systemctl show -p LoadState "$unit" 2>/dev/null) || continue
+        if [[ ${state#LoadState=} == loaded ]]; then
             printf '%s\n' "$unit"
         fi
     done
 }
 
 run_journal_source() {
-    local -a args=(-f --since "$JOURNAL_BACKFILL")
+    local -a args=(-f --since="$JOURNAL_BACKFILL")
     local -a units=()
     local unit
 

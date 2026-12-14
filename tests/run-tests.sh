@@ -126,6 +126,18 @@ check_file_content() {
     fi
 }
 
+check_equals() {
+    local name=$1 expected=$2 actual=$3
+    TESTS=$(( TESTS + 1 ))
+    if [[ $actual == "$expected" ]]; then
+        printf 'ok   %s\n' "$name"
+    else
+        printf 'FAIL %s\n     expected: %q\n     actual:   %q\n' \
+            "$name" "$expected" "$actual"
+        FAILURES=$(( FAILURES + 1 ))
+    fi
+}
+
 reset_state() {
     rm -rf -- "$STATE"
 }
@@ -224,6 +236,26 @@ test_dry_run_leaves_no_state() {
     check_file_absent "dry run writes no cooldowns" "${STATE}/cooldowns.tsv"
 }
 
+test_journal_unit_detection() {
+    local stubdir="${TMP}/bin" result
+
+    mkdir -p "$stubdir"
+    cat >"$stubdir/systemctl" <<'EOF'
+#!/usr/bin/env bash
+unit=${!#}
+case "$unit" in
+    ssh.service|systemd-logind.service) printf 'LoadState=loaded\n' ;;
+    *) printf 'LoadState=not-found\n' ;;
+esac
+EOF
+    chmod +x "$stubdir/systemctl"
+
+    # Old systemd prints LoadState=loaded (no --value support).
+    result=$(PATH="$stubdir:$PATH" bash -c 'source "$1"; journal_units' _ "$MONITOR")
+    check_equals "systemd units parsed from LoadState" \
+        $'ssh.service\nsystemd-logind.service' "$result"
+}
+
 test_cooldown_file_rewrite() {
     reset_state
     mkdir -p "$STATE"
@@ -297,6 +329,7 @@ main() {
     test_unknown_key
     test_new_ip
     test_dry_run_leaves_no_state
+    test_journal_unit_detection
     test_cooldown_file_rewrite
     test_cooldown_persists
     test_missing_config

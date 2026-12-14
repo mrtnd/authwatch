@@ -8,8 +8,8 @@ alerts through the [Brevo](https://www.brevo.com/) transactional API.
 - **Detection** — brute force, success after failures, username probing,
   unknown public keys, new addresses, root logins.
 - **Alerting** — one email per finding, with cooldowns and an hourly cap.
-- **No local MTA** — `curl` + `jq` POST to Brevo, same transport as
-  `uu-brevo-notify` but its own message format and config.
+- **No local MTA** — sends directly through the Brevo transactional API with
+  `curl` + `jq`.
 
 The shipped systemd unit logs records to **systemd-journald**
 (`journalctl -u authwatch`), so rotation, retention and access control come
@@ -77,12 +77,33 @@ journalctl -u authwatch -g 'FINDING severity=CRITICAL'
 - `ssh-keygen` (openssh-client) for resolving key fingerprints.
 - A Brevo account with a verified sender and an API key (only for alerts).
 
+### Platform support
+
+The daemon targets systemd-based Linux with glibc. There is no distro-specific
+code; it probes both unit names and both auth-log paths.
+
+| Platform | Event source | Status |
+| --- | --- | --- |
+| Debian 10+, Ubuntu 18.04+ | journal (`ssh.service`) or `/var/log/auth.log` | supported |
+| RHEL/CentOS/Rocky/Alma 8+, Fedora | journal (`sshd.service`) or `/var/log/secure` | supported |
+| RHEL/CentOS 7 | journal (`sshd.service`) or `/var/log/secure` | supported; systemd 219 handled |
+| openSUSE/SLES, Arch | journal | expected to work, not exercised here |
+| Alpine, Devuan, Void, Gentoo/OpenRC, NixOS | — | not supported without adaptation |
+
+On non-systemd systems there is no `journalctl`; `--source authlog` can work only
+if a compatible auth log exists and `bash`, `getent`, `flock`, `curl` and `jq`
+are installed. Non-FHS distributions such as NixOS need path changes.
+
+SELinux is not specially handled. The shipped unit runs as root and can write
+`/var/lib/authwatch` and `/var/log/authwatch-alerts.log` under the default
+unconfined service domain; a confined/custom policy needs matching rules.
+
 ## Installation
 
 ```bash
 # 1. Dependencies
 apt install curl jq openssh-client       # Debian/Ubuntu
-# dnf install curl jq openssh-clients    # RHEL/CentOS
+# dnf install curl jq openssh-clients    # RHEL/CentOS (jq may need EPEL on older releases)
 
 # 2. Files
 install -m 755 authwatch.sh /usr/local/bin/authwatch.sh
@@ -101,14 +122,8 @@ systemctl enable --now authwatch
 authwatch.sh --test-alert
 ```
 
-The Brevo values are the same ones `uu-brevo-notify` uses. If that project is
-already configured, copy its credentials:
-
-```bash
-grep -E '^(BREVO_API_KEY|SENDER_EMAIL|SENDER_NAME|RECIPIENT_EMAIL)=' \
-    /etc/uu-brevo-notify.conf >> /etc/authwatch.conf
-chmod 600 /etc/authwatch.conf
-```
+If Brevo is already configured elsewhere on this host, reuse those values in
+`/etc/authwatch.conf`; otherwise copy them from the Brevo dashboard.
 
 Check the daemon:
 
