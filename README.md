@@ -1,0 +1,510 @@
+# authwatch
+
+A small root daemon that watches system authentication events, keeps a
+human-readable audit trail, detects suspicious login behaviour, and emails
+alerts through the [Brevo](https://www.brevo.com/) transactional API.
+
+- **Audit trail** — every login attempt, method, key and source address.
+- **Detection** — brute force, success after failures, username probing,
+  unknown public keys, new addresses, root logins.
+- **Alerting** — one email per finding, with cooldowns and an hourly cap.
+- **No local MTA** — `curl` + `jq` POST to Brevo, same transport as
+  `uu-brevo-notify` but its own message format and config.
+
+The shipped systemd unit logs records to **systemd-journald**
+(`journalctl -u authwatch`), so rotation, retention and access control come
+from journald. `--output file` writes `/var/log/authwatch.log` instead.
+
+It replaces the two earlier per-platform scripts:
+
+| Old script | Covered |
+| --- | --- |
+| `authwatch-journal.sh` | systemd journal (`ssh`, `systemd-logind`) |
+| `authwatch-auth-or-secure.sh` | `/var/log/auth.log` / `/var/log/secure` |
+
+Both are now a single `authwatch.sh` with a `--source` switch.
+
+## What is recorded
+
+| Event | Log `Type` | `Status` | `AuthMethod` |
+| --- | --- | --- | --- |
+| SSH public key accepted | `SSH` | `SUCCESS` | `publickey` (+ `KeyHash`) |
+| SSH password accepted | `SSH` | `SUCCESS` | `password` |
+| SSH password rejected | `SSH` | `FAILED` | `password` |
+| SSH public key rejected | `SSH` | `FAILED` | `publickey` |
+| PAM authentication failure | `PAM` | `FAILED` | `pam` |
+| Local logind session opened | `LOGIN` | `SUCCESS` | `session` |
+| `su` session opened | `SU` | `SUCCESS` | `session` |
+
+PAM failures are audited but do not feed the brute-force counters: sshd already
+logs its own `Failed password` line for the same attempt, and counting both
+would double every failure.
+
+## What triggers an alert
+
+Detection runs in-process on SSH events. Each finding is written to the journal
+as a `FINDING` line and emailed once (subject to cooldown and rate cap).
+
+| Rule | Severity | Trigger | Defaults |
+| --- | --- | --- | --- |
+| `success-after-failures` | CRITICAL | A successful login for a user+IP after repeated failures | ≥5 failures in 600 s |
+| `key-unknown` | CRITICAL | Publickey login accepted, but the key is not in a readable `authorized_keys` | — |
+| `key-unverified` | WARNING | Publickey login accepted and the key could not be checked (no fingerprint or no readable key file) | — |
+| `brute-force-ip` | WARNING | Many failed attempts from one IP | ≥20 in 300 s |
+| `user-enumeration` | WARNING | Many distinct usernames tried from one IP | ≥20 in 600 s |
+| `new-ip` | WARNING | First successful login for a user from an address never seen before | on |
+| `root-login` | CRITICAL / WARNING | Successful root login: password (CRITICAL) or key (WARNING) | on |
+
+Defaults live in `/etc/authwatch.conf` (see Configuration).
+
+Finding line in the journal:
+
+```
+FINDING severity=CRITICAL rule=success-after-failures user=alice ip=203.0.113.5 summary=alice succeeded after 6 failed attempts from 203.0.113.5
+```
+
+```bash
+journalctl -u authwatch -g 'FINDING severity=CRITICAL'
+```
+
+## Requirements
+
+- Linux with bash 4.2 or newer.
+- `root` (journal access, `/run` lock, state and log writes).
+- `curl` and `jq` for email delivery.
+- One event source: `journalctl` (systemd) or `/var/log/auth.log` /
+  `/var/log/secure`.
+- `ssh-keygen` (openssh-client) for resolving key fingerprints.
+- A Brevo account with a verified sender and an API key (only for alerts).
+
+## Installation
+
+```bash
+# 1. Dependencies
+apt install curl jq openssh-client       # Debian/Ubuntu
+# dnf install curl jq openssh-clients    # RHEL/CentOS
+
+# 2. Files
+install -m 755 authwatch.sh /usr/local/bin/authwatch.sh
+install -m 644 authwatch.service /etc/systemd/system/authwatch.service
+install -D -m 644 README.md /usr/local/share/doc/authwatch/README.md
+
+# 3. Alert configuration (edit your Brevo details)
+install -m 600 config.example.conf /etc/authwatch.conf
+$EDITOR /etc/authwatch.conf
+
+# 4. Start
+systemctl daemon-reload
+systemctl enable --now authwatch
+
+# 5. Prove email works
+authwatch.sh --test-alert
+```
+
+The Brevo values are the same ones `uu-brevo-notify` uses. If that project is
+already configured, copy its credentials:
+
+```bash
+grep -E '^(BREVO_API_KEY|SENDER_EMAIL|SENDER_NAME|RECIPIENT_EMAIL)=' \
+    /etc/uu-brevo-notify.conf >> /etc/authwatch.conf
+chmod 600 /etc/authwatch.conf
+```
+
+Check the daemon:
+
+```bash
+systemctl status authwatch
+journalctl -u authwatch -f
+journalctl -u authwatch -g FINDING
+```
+
+If you migrated from the old two-script setup, remove its flat log and
+logrotate rule once you no longer need them:
+
+```bash
+rm -f /var/log/login_attempts.log /etc/logrotate.d/login-monitor
+```
+
+### Migrating from `login-monitor`
+
+The project was previously named `login-monitor`. If an earlier build is
+installed, move its config and state before starting `authwatch`:
+
+```bash
+systemctl disable --now login-monitor
+mv /etc/login-monitor.conf /etc/authwatch.conf
+mv /var/lib/login-monitor /var/lib/authwatch
+rm -f /etc/systemd/system/login-monitor.service
+systemctl daemon-reload
+
+# install authwatch.sh + authwatch.service (steps above), then:
+systemctl enable --now authwatch
+authwatch.sh --test-alert
+```
+
+## Configuration
+
+`/etc/authwatch.conf` is a shell fragment sourced by the daemon. Keep it
+`root:root`, mode `600`; the script warns if it is group/world readable. Missing
+config is allowed (thresholds at defaults, alerts disabled).
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `BREVO_API_KEY` | — | Brevo API key (`xkeysib-...`) |
+| `SENDER_EMAIL` | — | Verified sender address |
+| `SENDER_NAME` | hostname | Sender display name |
+| `RECIPIENT_EMAIL` | — | Alert recipient |
+| `BRUTE_IP_COUNT` | `20` | Failed attempts from one IP that trigger an alert |
+| `BRUTE_IP_WINDOW` | `300` | Seconds for the brute-force window |
+| `FAILS_BEFORE_SUCCESS` | `5` | Failures for a user+IP that make the next success critical |
+| `SUCCESS_FAIL_WINDOW` | `600` | Seconds for the failure-then-success window |
+| `ENUM_USER_COUNT` | `20` | Distinct usernames from one IP that trigger an alert |
+| `ENUM_WINDOW` | `600` | Seconds for the username-probing window |
+| `ALERT_COOLDOWN` | `1800` | Seconds before the same rule+user+IP can email again (`0` = off) |
+| `MAX_ALERTS_PER_HOUR` | `6` | Hourly email cap (`0` = unlimited) |
+| `NEW_IP_ALERTS` | `1` | Alert on a user's first login from a new address |
+| `ROOT_LOGIN_ALERTS` | `1` | Alert on successful root logins |
+
+If `BREVO_API_KEY`, `SENDER_EMAIL` or `RECIPIENT_EMAIL` is empty, or `curl`/`jq`
+is missing, alerting is disabled with a warning at startup — detection and the
+audit trail continue.
+
+## Alert delivery
+
+- **One email per finding.** A sustained attack produces one email per
+  `rule+user+IP` per `ALERT_COOLDOWN`, capped at `MAX_ALERTS_PER_HOUR`.
+- **Suppressed alerts are still findings.** The `FINDING` line is always
+  journaled, even when cooling down, rate-limited or running with
+  `--no-alerts`.
+- **Delivery failures never stop monitoring.** The failed send is logged to the
+  alert log and the daemon continues. The record was already written, and
+  journald buffers events while a send is in flight.
+- **Dry run** — `--alert-dry-run` prints the full email instead of sending it and
+  writes no persistent state (baselines and cooldowns are untouched).
+
+Subject and body:
+
+```
+Subject: [debian] CRITICAL authwatch: alice succeeded after 6 failed attempts from 203.0.113.5
+
+2026-12-14 06:44:07 — authwatch on debian
+
+Severity: CRITICAL
+Rule:     success-after-failures
+User:     alice
+Source:   203.0.113.5
+
+alice succeeded after 6 failed attempts from 203.0.113.5
+
+6 failed attempts from 203.0.113.5 were followed by a successful publickey login for alice within 10 minutes.
+
+(Automatic message from authwatch.sh — log: /var/log/authwatch-alerts.log)
+```
+
+Delivery results and rate-limit suppression are appended to
+`/var/log/authwatch-alerts.log` (`640`, root and the first admin group that
+exists). Rotate it with logrotate; no restart is needed because each write opens
+the file:
+
+```
+/var/log/authwatch-alerts.log {
+    weekly
+    rotate 12
+    compress
+    missingok
+    notifempty
+    create 640 root adm
+}
+```
+
+## Usage
+
+```
+authwatch.sh [options]
+
+  --source SOURCE      auto (default), journal, authlog, stdin
+  --log-file PATH      Audit log destination (default: /var/log/authwatch.log)
+  --output MODE        file (default) or stdout
+  --key-dir DIR        Directory with per-user authorized_keys files (repeatable,
+                       replaces the default list)
+  --config PATH        Alert/detection config (default: /etc/authwatch.conf)
+  --state-dir PATH     Baseline and cooldown state (default: /var/lib/authwatch)
+  --alert-log PATH     Delivery log (default: /var/log/authwatch-alerts.log)
+  --no-alerts          Detect and journal findings, but send no email
+  --alert-dry-run      Print alert emails instead of sending them
+  --test-alert         Send a test email and exit
+  --no-lock            Skip the single-instance lock (one-off/backfill runs)
+  -h, --help           Show help
+```
+
+Examples:
+
+```bash
+# Normal daemon use: pick journald or auth.log automatically
+authwatch.sh
+
+# What the systemd unit runs: records go to journald
+authwatch.sh --output stdout
+
+# Opt back into a flat file
+authwatch.sh --output file --log-file /var/log/authwatch.log
+
+# Replay a file: full detection and email rendering, nothing sent
+authwatch.sh --source stdin --output stdout --alert-dry-run < sample.log
+
+# Detection only, no email (still journals FINDING lines)
+authwatch.sh --no-alerts
+
+# Check the Brevo settings
+authwatch.sh --test-alert
+
+# Non-standard per-user key directory
+authwatch.sh --key-dir /etc/ssh/keys --key-dir /srv/keys
+```
+
+## Log format
+
+One line per event. Under journald each line is prefixed by journald metadata:
+
+```
+Dec 14 06:44:07 host authwatch.sh[812]: [2026-12-14 06:44:07] SSH - User: alice, IP: 203.0.113.5, Status: SUCCESS, AuthMethod: publickey, KeyHash: 256 SHA256:owz7...Qw alice@laptop (ED25519)
+Dec 14 06:44:07 host authwatch.sh[812]: [2026-12-14 06:44:07] SSH - User: bob, IP: 198.51.100.7, Status: FAILED, AuthMethod: password
+Dec 14 06:44:07 host authwatch.sh[812]: [2026-12-14 06:44:07] PAM - User: alice, IP: 192.0.2.11, Status: FAILED, AuthMethod: pam
+```
+
+Extract just the records:
+
+```bash
+journalctl -u authwatch -o cat | grep -v '^FINDING '
+```
+
+`KeyHash` is the matching line from the user's `authorized_keys` as printed by
+`ssh-keygen -l`, or `N/A` when the presented key is not found in any configured
+key file.
+
+With `--output file`, the log file is created with mode `640`, owned by
+`root:adm` (or `root:admin`, `root:wheel`, `root:root`, whichever group exists
+first).
+
+## State
+
+Persistent state lives in `/var/lib/authwatch/` (mode `700`, files `600`):
+
+| File | Purpose |
+| --- | --- |
+| `known_ips.tsv` | `user<TAB>ip<TAB>first_seen` — baseline for the `new-ip` rule |
+| `cooldowns.tsv` | `rule\|user\|ip<TAB>until_epoch` — survives restarts |
+
+Both are written atomically or append-only and are safe to delete to rebuild the
+baseline (the next login from each address will alert again). Detection windows
+(brute force, enumeration, success-after-failures) are in-memory and reset on
+restart; fixed windows are anchored at the first matching attempt.
+
+## How it works
+
+### Call flow
+
+```mermaid
+flowchart TD
+    A["main(args)"] --> B["parse_args / validate_config"]
+    B --> C["load_config + validate_tunables"]
+    C --> D{"--test-alert?"}
+    D -->|yes| E["run_test_alert"]
+    D -->|no| F["init_alerting + ensure_state_dir"]
+    F --> G["ensure_log_file + acquire_lock"]
+    G --> H["load_state (known IPs, cooldowns)"]
+    H --> I{"find_event_source"}
+    I -->|journal| J["run_journal_source"]
+    I -->|authlog| K["run_authlog_source"]
+    I -->|stdin| L["read_lines"]
+    J --> L
+    K --> L
+    L --> M["handle_line"]
+```
+
+### Detection flow
+
+```mermaid
+flowchart TD
+    L["handle_line<br/>parse + NOW"] --> R["emit_record<br/>audit first"]
+    R --> S{"event"}
+    S -->|SSH publickey success| T["key-unknown / key-unverified"]
+    S -->|SSH success| U["success-after-failures<br/>new-ip / root-login"]
+    S -->|SSH failure| V["brute-force-ip<br/>user-enumeration"]
+    T --> F["report_finding"]
+    U --> F
+    V --> F
+    F --> J["journal FINDING line"]
+    F --> C{"cooldown / hourly cap"}
+    C -->|suppressed| X["journal only"]
+    C -->|pass| Y["Brevo email"]
+    Y --> Z["/var/log/authwatch-alerts.log"]
+```
+
+### Startup order
+
+1. `parse_args` / `validate_config` — CLI only, no side effects.
+2. `load_config` — sources `/etc/authwatch.conf`, warns on missing config or
+   loose permissions; `validate_tunables` rejects invalid numbers.
+3. `init_alerting` — sets the host name and disables email with a warning if
+   credentials or `curl`/`jq` are missing.
+4. `ensure_state_dir` / `ensure_log_file` — `700`/`640` permissions.
+5. `acquire_lock` — `flock` on `/run/authwatch.lock`; a second instance
+   exits instead of running twice (the old `pidof` check was racy).
+6. `load_state` — known addresses and cooldowns.
+7. `find_event_source` — `auto` prefers the journal when `journalctl` exists and
+   an `ssh`/`sshd`/`systemd-logind` unit is loaded, otherwise the first existing
+   auth log.
+
+### Event matching
+
+`handle_line` tests the line against each known pattern in order and returns as
+soon as one matches, so each line costs one pass instead of the previous six
+`grep -o | cut` subshells:
+
+| Pattern | Fields written |
+| --- | --- |
+| `Accepted publickey for USER from IP` | `SSH SUCCESS publickey`, key hash looked up |
+| `Accepted password for USER from IP` | `SSH SUCCESS password` |
+| `Failed password for [invalid user ]USER from IP` | `SSH FAILED password` (user, not `invalid`) |
+| `Failed publickey for [invalid user ]USER from IP` | `SSH FAILED publickey` |
+| `... authentication failure ... user=U rhost=IP` | `PAM FAILED pam` |
+| `New session N of user U` | `LOGIN SUCCESS session` |
+| `su... session opened for user U(...)` | `SU SUCCESS session` |
+
+Key resolution only happens for a **successful** publickey login. Files
+searched for `USER`:
+
+1. `~USER/.ssh/authorized_keys` (home directory from `getent passwd`)
+2. `<key-dir>/USER` for every `--key-dir` (defaults: `/etc/ssh/authorized_keys`,
+   `/shared/ssh_keys`, `/opt/ssh/authorized_keys`)
+
+`ssh-keygen -l` output is cached per file and mtime, so repeated logins by the
+same user do not re-fork `ssh-keygen`.
+
+## Behaviour changes from the old scripts
+
+- **Alerting added** — brute force, success-after-failures, username probing,
+  unknown keys, new addresses and root logins, delivered over Brevo with
+  cooldown and rate limiting.
+- **One script instead of two**, selected with `--source`. `auto` prefers the
+  journal on systemd hosts.
+- **`invalid user` bug fixed**: `Failed password for invalid user admin` used to
+  be logged as user `invalid`; it now logs `admin`.
+- **`KeyHash: N/A` is actually emitted** when no key matches. The old
+  `echo | grep | head || echo N/A` pipeline always reported success, leaving an
+  empty field.
+- **Key matching is literal**, not a regex, so `+`, `/` and `.` in fingerprints
+  cannot cause false or missed matches.
+- **No key enumeration on failed logins.** The old code ran `ssh-keygen` and
+  scanned four directories on every failure (a fork-heavy amplification target
+  under brute force) and wrote misleading `PossibleKeyHashes`. Failures now
+  record only the user, IP and method.
+- **Hardcoded `/home/martin`, `/home/jump` paths removed.** They could never
+  match anything, because the loop appended the username to a path that already
+  ended in `authorized_keys`. Use `--key-dir` for custom key stores.
+- **Both `ssh.service` and `sshd.service` are probed**, so the journal backend
+  also works on RHEL/CentOS.
+- **`pidof` replaced with `flock`**; the systemd unit now uses
+  `Restart=on-failure` + `RestartSec=5s` instead of `Restart=always`, so a
+  misconfiguration no longer produces a tight restart loop.
+- **`read -r` / `IFS=`** is used for log lines, so backslashes are no longer
+  mangled.
+- **Startup backfill**: `--since -5min` re-reads recent journal records instead
+  of `--since now`, so events during a restart are not lost.
+- Record format keeps the old shape, so existing log consumers keep working.
+  Successful publickey logins always use the `KeyHash` label (the auth.log
+  script used `UsedKeyHash`), and `AuthMethod` is included for every event that
+  has one.
+
+## Operations
+
+### Retention
+
+Records live in the journal, so retention is controlled by journald
+(`/etc/systemd/journald.conf`):
+
+- `SystemMaxUse=`, `SystemMaxFileSize=`, `MaxRetentionSec=` cap disk usage.
+- `journalctl --vacuum-time=90d` / `--vacuum-size=1G` prunes on demand.
+- `Storage=persistent` keeps records across reboots; `volatile` loses them.
+- `NEW_IP` baselines and cooldowns are separate, in `/var/lib/authwatch/`.
+
+The alert log needs the logrotate rule shown under Alert delivery.
+
+### Flat-file mode
+
+If you prefer `/var/log/authwatch.log`, remove `--output stdout` from
+`ExecStart` in the unit (the script then defaults to `file`) and add:
+
+```
+/var/log/authwatch.log {
+    weekly
+    rotate 12
+    compress
+    missingok
+    notifempty
+    create 640 root adm
+    postrotate
+        systemctl try-restart authwatch >/dev/null 2>&1 || true
+    endscript
+}
+```
+
+The restart is needed because the daemon holds the audit file open in append
+mode. `tail -F` handles rotation of the source auth log itself.
+
+### Troubleshooting
+
+| Symptom | Likely cause |
+| --- | --- |
+| `no usable event source found` | No `journalctl` and no `/var/log/auth.log`/`secure`; pass `--source`. |
+| `no SSH or logind units found in the journal` | Unusual unit names; check `systemctl list-units | grep -E 'ssh|logind'`. |
+| `alerting disabled: ... must be set` | Brevo credentials missing in `/etc/authwatch.conf`. |
+| `alerting disabled: curl/jq not found` | Install the dependency. |
+| `test alert delivery failed` | API key, verified sender, or network; see the alert log. |
+| `WARNING: config ... has mode ...` | `chmod 600 /etc/authwatch.conf`. |
+| Finding in journal but no email | Cooldown, hourly cap, `--no-alerts` or `--alert-dry-run`. |
+| `another instance is already running` | Stale service plus a manual run; stop one. |
+| `KeyHash: N/A` on every login | Key file location not covered; add `--key-dir`. |
+
+### Testing
+
+The offline suite uses `--source stdin --alert-dry-run --no-lock`, temporary
+config/state paths, and never sends email:
+
+```bash
+./tests/run-tests.sh
+```
+
+It covers parsing, brute force, success-after-failures, username enumeration,
+root logins, known/unknown keys, new-address baselines, in-run and persisted
+cooldowns, dry-run state isolation, missing config and the test-alert path. The
+script is also safe to `source`: `main` only runs when executed directly
+(`BASH_SOURCE[0] == $0`).
+
+## Limitations
+
+- **Auth events only.** It does not watch file integrity, processes, kernel
+  modules or outbound traffic; use `auditd`, AIDE or Wazuh for that. It also
+  does not block attackers — `fail2ban`/`CrowdSec` are better at active
+  response.
+- **Fixed windows.** Detection windows are anchored at the first attempt and
+  reset on restart (the hourly email cap resets too); they are not sliding
+  windows and there is no cross-host correlation or GeoIP/ASN enrichment.
+- **Email is best effort.** A failure is logged but not retried beyond the next
+  cooldown expiration. If the host is compromised and egress is blocked, no
+  alert leaves the machine; a dead-man switch or off-host log copy is the
+  antidote.
+- **Key checks only read files.** A valid key supplied through sshd's
+  `AuthorizedKeysCommand`, a chroot, or a custom `AuthorizedKeysFile` outside the
+  searched paths can be reported as `key-unknown`; add its directory with
+  `--key-dir`.
+- **Synchronous delivery** can pause parsing for up to 20 s per email; journald
+  buffers auth events, so nothing is lost, but detection is delayed.
+- Linux-oriented: relies on `getent`, `flock`, `journalctl`/log files, and
+  `stat -c` (with a BSD `stat -f` fallback). On a non-Linux host it warns and
+  skips the lock, which is fine for `--source stdin` testing only.
+- `systemd-logind` emits `New session` for SSH logins too, so a remote login
+  produces both an `SSH` and a `LOGIN` record.
+- Alert emails reveal usernames, source IPs and login times. Journal access is
+  governed by journald; config and state are root-only.
