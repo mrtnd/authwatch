@@ -25,6 +25,43 @@ It replaces the two earlier per-platform scripts:
 
 Both are now a single `authwatch.sh` with a `--source` switch.
 
+## Overview
+
+```mermaid
+flowchart LR
+    subgraph Sources
+        J["systemd journal<br/>sshd, su, sudo, login, logind"]
+        A["auth.log or secure"]
+        S["stdin<br/>tests and backfill"]
+    end
+
+    subgraph Authwatch["authwatch.sh"]
+        P["handle_line<br/>parse event"]
+        R["emit_record<br/>audit trail"]
+        D["detection rules"]
+        F["report_finding<br/>FINDING line"]
+        C{"cooldown / hourly cap?"}
+    end
+
+    subgraph Outputs
+        L["journald, log file<br/>or stdout"]
+        AL["alert log"]
+        M["Brevo email"]
+        ST["state directory<br/>known IPs + cooldowns"]
+    end
+
+    J --> P
+    A --> P
+    S --> P
+    P --> R --> L
+    P --> D --> F --> C
+    C -->|suppressed| L
+    C -->|allowed| M
+    M --> AL
+    D <--> ST
+    C --> ST
+```
+
 ## What is recorded
 
 | Event | Log `Type` | `Status` | `AuthMethod` |
