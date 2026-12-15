@@ -31,12 +31,14 @@ cleanup() {
 trap cleanup EXIT
 
 run_monitor() {
+    local config=${1:-$CONFIG}
+
     bash "$MONITOR" \
         --source stdin \
         --output stdout \
         --alert-dry-run \
         --no-lock \
-        --config "$CONFIG" \
+        --config "$config" \
         --state-dir "$STATE" \
         --alert-log "$ALERT_LOG" \
         --log-file "${TMP}/audit.log" 2>&1
@@ -66,6 +68,18 @@ EOF
 write_new_ip_config() {
     sed 's/^NEW_IP_ALERTS=0$/NEW_IP_ALERTS=1/' "$CONFIG" >"${TMP}/config-newip.conf"
     chmod 600 "${TMP}/config-newip.conf"
+}
+
+write_cap_config() {
+    sed 's/^MAX_ALERTS_PER_HOUR=50$/MAX_ALERTS_PER_HOUR=1/' "$CONFIG" >"${TMP}/config-cap.conf"
+    chmod 600 "${TMP}/config-cap.conf"
+}
+
+write_user_brute_config() {
+    sed -e 's/^BRUTE_IP_COUNT=3$/BRUTE_IP_COUNT=50\nBRUTE_USER_COUNT=2\nBRUTE_USER_WINDOW=600/' \
+        -e 's/^ENUM_USER_COUNT=3$/ENUM_USER_COUNT=50/' \
+        "$CONFIG" >"${TMP}/config-userbrute.conf"
+    chmod 600 "${TMP}/config-userbrute.conf"
 }
 
 check() {
@@ -165,6 +179,29 @@ test_bruteforce_and_success() {
     check "failed attempts audited" "User: bob, IP: 192.0.2.9, Status: FAILED"
 }
 
+test_keyboard_interactive() {
+    reset_state
+    OUT=$(printf '%s\n' \
+        'Dec 14 06:05:01 host sshd[1]: Failed keyboard-interactive/pam for bob from 192.0.2.20 port 1 ssh2' \
+        'Dec 14 06:05:02 host sshd[1]: Failed keyboard-interactive/pam for bob from 192.0.2.20 port 2 ssh2' \
+        'Dec 14 06:05:03 host sshd[1]: Failed keyboard-interactive/pam for bob from 192.0.2.20 port 3 ssh2' \
+        'Dec 14 06:05:04 host sshd[1]: Accepted keyboard-interactive/pam for bob from 192.0.2.20 port 4 ssh2' \
+        'Dec 14 06:05:05 host sshd[1]: Accepted keyboard-interactive for carol from 203.0.113.9 port 1 ssh2' \
+        'Dec 14 06:05:06 host sshd[1]: Failed keyboard-interactive/pam for invalid user a from 192.0.2.21 port 1 ssh2' \
+        'Dec 14 06:05:07 host sshd[1]: Failed keyboard-interactive/pam for invalid user b from 192.0.2.21 port 2 ssh2' \
+        'Dec 14 06:05:08 host sshd[1]: Failed keyboard-interactive/pam for invalid user c from 192.0.2.21 port 3 ssh2' \
+        | run_monitor)
+    check "keyboard-interactive failures audited" "User: bob, IP: 192.0.2.20, Status: FAILED"
+    check "keyboard-interactive success audited" "User: bob, IP: 192.0.2.20, Status: SUCCESS"
+    check "keyboard-interactive brute force" "rule=brute-force-ip"
+    check "keyboard-interactive success after failures" "rule=success-after-failures"
+    check "keyboard-interactive without pam suffix audited" \
+        "User: carol, IP: 203.0.113.9, Status: SUCCESS"
+    check "invalid user with keyboard-interactive parsed" \
+        "User: c, IP: 192.0.2.21, Status: FAILED"
+    check "keyboard-interactive enumeration" "rule=user-enumeration"
+}
+
 test_enumeration() {
     reset_state
     OUT=$(printf '%s\n' \
@@ -180,9 +217,31 @@ test_root_login() {
     reset_state
     OUT=$(printf '%s\n' \
         'Dec 14 06:20:01 host sshd[1]: Accepted password for root from 203.0.113.5 port 1 ssh2' \
+        'Dec 14 06:20:02 host sshd[1]: Accepted keyboard-interactive/pam for root from 203.0.113.6 port 1 ssh2' \
         | run_monitor)
     check "root password login detection" "rule=root-login"
     check "root login is critical" "severity=CRITICAL rule=root-login"
+    check "root keyboard-interactive login is critical" \
+        "severity=CRITICAL rule=root-login user=root ip=203.0.113.6"
+}
+
+test_critical_bypasses_cap() {
+    reset_state
+    write_cap_config
+    OUT=$(printf '%s\n' \
+        'Dec 14 06:25:01 host sshd[1]: Failed password for bob from 192.0.2.9 port 1 ssh2' \
+        'Dec 14 06:25:02 host sshd[1]: Failed password for bob from 192.0.2.9 port 2 ssh2' \
+        'Dec 14 06:25:03 host sshd[1]: Failed password for bob from 192.0.2.9 port 3 ssh2' \
+        'Dec 14 06:25:04 host sshd[1]: Failed password for dave from 192.0.2.10 port 1 ssh2' \
+        'Dec 14 06:25:05 host sshd[1]: Failed password for dave from 192.0.2.10 port 2 ssh2' \
+        'Dec 14 06:25:06 host sshd[1]: Failed password for dave from 192.0.2.10 port 3 ssh2' \
+        'Dec 14 06:25:07 host sshd[1]: Accepted password for root from 203.0.113.9 port 1 ssh2' \
+        | run_monitor "${TMP}/config-cap.conf")
+    check "hourly cap suppresses warning email" "rate cap reached"
+    check "critical finding still reported" "severity=CRITICAL rule=root-login"
+    check "critical email bypasses the cap" \
+        "Subject: [${HOST_SHORT}] CRITICAL authwatch: root logged in with password"
+    check_count "warning and critical both emailed" "--- ALERT (dry run)" 2
 }
 
 test_unknown_key() {
@@ -256,12 +315,37 @@ EOF
         $'ssh.service\nsystemd-logind.service' "$result"
 }
 
+test_journal_identifier_filter() {
+    local stubdir="${TMP}/bin-ident" args_file="${TMP}/journal-args.txt" result
+
+    mkdir -p "$stubdir"
+    cat >"$stubdir/systemctl" <<'EOF'
+#!/usr/bin/env bash
+printf 'LoadState=loaded\n'
+EOF
+    cat >"$stubdir/journalctl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >"$ARGS_FILE"
+EOF
+    chmod +x "$stubdir/systemctl" "$stubdir/journalctl"
+
+    ARGS_FILE="$args_file" PATH="$stubdir:$PATH" bash -c '
+        source "$1"
+        run_journal_source
+    ' _ "$MONITOR" 2>/dev/null
+    result=$(<"$args_file")
+    check_equals "journal source filters by syslog identifier" \
+        "-f --since=-5min -t sshd -t sshd-auth -t sshd-session -t su -t sudo -t login -t systemd-logind" \
+        "$result"
+}
+
 test_cooldown_file_rewrite() {
     reset_state
     mkdir -p "$STATE"
 
     # White-box: source the daemon so an expired entry is rewritten.
-    bash -c '
+    local remaining
+    remaining=$(bash -c '
         source "$1"
         STATE_DIR=$2
         NOW=1000
@@ -269,10 +353,109 @@ test_cooldown_file_rewrite() {
         COOLDOWN["stale|192.0.2.1"]=500
         COOLDOWN["fresh|192.0.2.1"]=1010
         save_cooldowns
-    ' _ "$MONITOR" "$STATE"
+        printf "%s\n" "${!COOLDOWN[@]}"
+    ' _ "$MONITOR" "$STATE")
 
     check_file_content "expired cooldowns are pruned" \
         "${STATE}/cooldowns.tsv" $'fresh|192.0.2.1\t1010'
+    check_equals "expired cooldowns are pruned from memory" \
+        "fresh|192.0.2.1" "$remaining"
+}
+
+test_brute_force_user() {
+    reset_state
+    write_user_brute_config
+    OUT=$(printf '%s\n' \
+        'Dec 14 06:35:01 host sshd[1]: Failed password for alice from 192.0.2.31 port 1 ssh2' \
+        'Dec 14 06:35:02 host sshd[1]: Failed password for alice from 192.0.2.32 port 1 ssh2' \
+        | run_monitor "${TMP}/config-userbrute.conf")
+    check "per-user brute force detection" "rule=brute-force-user"
+    check "per-user brute force finding" \
+        "severity=WARNING rule=brute-force-user user=alice ip=-"
+    check_absent "single attempts per IP do not trigger IP rule" "rule=brute-force-ip"
+}
+
+test_critical_does_not_consume_cap() {
+    reset_state
+    write_cap_config
+    OUT=$(printf '%s\n' \
+        'Dec 14 06:36:01 host sshd[1]: Accepted password for root from 203.0.113.9 port 1 ssh2' \
+        'Dec 14 06:36:02 host sshd[1]: Failed password for bob from 192.0.2.9 port 1 ssh2' \
+        'Dec 14 06:36:03 host sshd[1]: Failed password for bob from 192.0.2.9 port 2 ssh2' \
+        'Dec 14 06:36:04 host sshd[1]: Failed password for bob from 192.0.2.9 port 3 ssh2' \
+        | run_monitor "${TMP}/config-cap.conf")
+    check "warning email still sent after critical" \
+        "Subject: [${HOST_SHORT}] WARNING authwatch: 3 failed attempts from 192.0.2.9"
+    check_count "critical and warning both emailed" "--- ALERT (dry run)" 2
+}
+
+test_zero_threshold_rejected() {
+    reset_state
+    sed 's/^FAILS_BEFORE_SUCCESS=2$/FAILS_BEFORE_SUCCESS=0/' \
+        "$CONFIG" >"${TMP}/config-zero.conf"
+    chmod 600 "${TMP}/config-zero.conf"
+    OUT=$(printf '%s\n' \
+        'Dec 14 06:37:01 host sshd[1]: Accepted password for alice from 203.0.113.5 port 1 ssh2' \
+        | run_monitor "${TMP}/config-zero.conf")
+    check "zero failure threshold rejected" "FAILS_BEFORE_SUCCESS must be a positive integer"
+    check_absent "invalid config produces no finding" "FINDING"
+}
+
+test_config_permissions_rejected() {
+    reset_state
+    cp "$CONFIG" "${TMP}/config-loose.conf"
+    chmod 644 "${TMP}/config-loose.conf"
+    OUT=$(printf '%s\n' \
+        'Dec 14 06:38:01 host sshd[1]: Accepted password for alice from 203.0.113.5 port 1 ssh2' \
+        | run_monitor "${TMP}/config-loose.conf")
+    check "group/world-readable config rejected" "insecure mode 644"
+
+    ln -s "$CONFIG" "${TMP}/config-link.conf"
+    OUT=$(printf '%s\n' \
+        'Dec 14 06:38:02 host sshd[1]: Accepted password for alice from 203.0.113.5 port 1 ssh2' \
+        | run_monitor "${TMP}/config-link.conf")
+    check "symlink config rejected" "must not be a symlink"
+}
+
+test_config_does_not_override_cli() {
+    reset_state
+    cat >"${TMP}/config-override.conf" <<'EOF'
+SOURCE="journal"
+OUTPUT_MODE="file"
+LOG_FILE="/nonexistent/authwatch.log"
+STATE_DIR="/nonexistent/authwatch-state"
+ALERTS_ENABLED=0
+NEW_IP_ALERTS=0
+EOF
+    chmod 600 "${TMP}/config-override.conf"
+    OUT=$(printf '%s\n' \
+        'Dec 14 06:39:01 host sshd[1]: Accepted password for alice from 203.0.113.5 port 1 ssh2' \
+        | run_monitor "${TMP}/config-override.conf")
+    check "config cannot override event source" "User: alice, IP: 203.0.113.5, Status: SUCCESS"
+    check_absent "config cannot override output mode" "FINDING"
+}
+
+test_authlog_backfill() {
+    local stubdir="${TMP}/bin-tail" args_file="${TMP}/tail-args.txt"
+
+    mkdir -p "$stubdir"
+    cat >"$stubdir/tail" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >"$ARGS_FILE"
+EOF
+    chmod +x "$stubdir/tail"
+
+    ARGS_FILE="$args_file" PATH="$stubdir:$PATH" bash -c '
+        source "$1"
+        AUTHLOG_BACKFILL_LINES=5
+        auth_log_file() { printf "/var/log/auth.log"; }
+        run_authlog_source
+    ' _ "$MONITOR" 2>/dev/null
+
+    local result
+    result=$(<"$args_file")
+    check_equals "authlog replays configured backfill lines" \
+        "-n 5 -F -- /var/log/auth.log" "$result"
 }
 
 test_cooldown_persists() {
@@ -324,14 +507,23 @@ main() {
     write_config
     test_normal_login
     test_bruteforce_and_success
+    test_keyboard_interactive
     test_enumeration
     test_root_login
+    test_critical_bypasses_cap
     test_unknown_key
     test_new_ip
     test_dry_run_leaves_no_state
     test_journal_unit_detection
+    test_journal_identifier_filter
+    test_authlog_backfill
     test_cooldown_file_rewrite
     test_cooldown_persists
+    test_brute_force_user
+    test_critical_does_not_consume_cap
+    test_zero_threshold_rejected
+    test_config_permissions_rejected
+    test_config_does_not_override_cli
     test_missing_config
     test_test_alert
 

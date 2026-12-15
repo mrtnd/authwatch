@@ -4,7 +4,7 @@
 # email alerts about suspicious logins.
 #
 # Event sources:
-#   journal   systemd journal (ssh.service / sshd.service / systemd-logind.service)
+#   journal   systemd journal (sshd, su, sudo, login, systemd-logind)
 #   authlog   classic log files (/var/log/auth.log or /var/log/secure)
 #   stdin     read events from standard input (for testing and backfills)
 #
@@ -56,6 +56,8 @@ KEY_DIRS=("${DEFAULT_KEY_DIRS[@]}")
 # Defaults for tunables; /etc/authwatch.conf may override them.
 BRUTE_IP_COUNT=20           # failed attempts from one IP...
 BRUTE_IP_WINDOW=300         # ...within this many seconds
+BRUTE_USER_COUNT=20         # failed attempts against one username...
+BRUTE_USER_WINDOW=600       # ...from any address within this many seconds
 FAILS_BEFORE_SUCCESS=5      # failures for a user+IP...
 SUCCESS_FAIL_WINDOW=600     # ...within this many seconds, followed by success
 ENUM_USER_COUNT=20          # distinct usernames from one IP...
@@ -64,6 +66,7 @@ ALERT_COOLDOWN=1800         # do not repeat the same rule+user+IP for this long
 MAX_ALERTS_PER_HOUR=6       # 0 = unlimited
 NEW_IP_ALERTS=1             # alert on a user's first login from a new address
 ROOT_LOGIN_ALERTS=1         # alert on successful root logins
+AUTHLOG_BACKFILL_LINES=0    # lines replayed by tail when authlog mode starts
 
 # Brevo settings, filled in by load_config().
 BREVO_API_KEY=""
@@ -101,6 +104,7 @@ declare -A COOLDOWN=()
 # In-memory detection windows.
 declare -A IP_FAIL_START=() IP_FAIL_COUNT=()
 declare -A UF_FAIL_START=() UF_FAIL_COUNT=()
+declare -A USER_FAIL_START=() USER_FAIL_COUNT=() USER_FAIL_IPS=()
 declare -A ENUM_START=() ENUM_COUNT=() ENUM_SEEN=()
 
 # ---------------------------------------------------------------------------
@@ -249,19 +253,25 @@ validate_config() {
 validate_tunables() {
     local name value
 
-    for name in BRUTE_IP_COUNT BRUTE_IP_WINDOW FAILS_BEFORE_SUCCESS \
-                SUCCESS_FAIL_WINDOW ENUM_USER_COUNT ENUM_WINDOW \
-                ALERT_COOLDOWN MAX_ALERTS_PER_HOUR; do
+    for name in BRUTE_IP_COUNT BRUTE_USER_COUNT FAILS_BEFORE_SUCCESS \
+                ENUM_USER_COUNT; do
+        value=${!name}
+        [[ $value =~ ^[1-9][0-9]*$ ]] || fail "config $name must be a positive integer"
+    done
+
+    for name in BRUTE_IP_WINDOW BRUTE_USER_WINDOW SUCCESS_FAIL_WINDOW \
+                ENUM_WINDOW ALERT_COOLDOWN MAX_ALERTS_PER_HOUR \
+                AUTHLOG_BACKFILL_LINES; do
         value=${!name}
         [[ $value =~ ^[0-9]+$ ]] || fail "config $name must be a non-negative integer"
     done
 
-    (( BRUTE_IP_WINDOW >= TRACKING_PRUNE_INTERVAL )) \
-        || fail "config BRUTE_IP_WINDOW must be at least $TRACKING_PRUNE_INTERVAL"
-    (( SUCCESS_FAIL_WINDOW >= TRACKING_PRUNE_INTERVAL )) \
-        || fail "config SUCCESS_FAIL_WINDOW must be at least $TRACKING_PRUNE_INTERVAL"
-    (( ENUM_WINDOW >= TRACKING_PRUNE_INTERVAL )) \
-        || fail "config ENUM_WINDOW must be at least $TRACKING_PRUNE_INTERVAL"
+    for name in BRUTE_IP_WINDOW BRUTE_USER_WINDOW SUCCESS_FAIL_WINDOW \
+                ENUM_WINDOW; do
+        value=${!name}
+        (( value >= TRACKING_PRUNE_INTERVAL )) \
+            || fail "config $name must be at least $TRACKING_PRUNE_INTERVAL"
+    done
 
     for name in NEW_IP_ALERTS ROOT_LOGIN_ALERTS; do
         value=${!name}
@@ -274,8 +284,32 @@ validate_tunables() {
 # ---------------------------------------------------------------------------
 
 load_config() {
-    if [[ ! -f $CONFIG_FILE ]]; then
+    if [[ ! -e $CONFIG_FILE && ! -L $CONFIG_FILE ]]; then
         warn "config not found: $CONFIG_FILE (thresholds at defaults)"
+        return 0
+    fi
+
+    # The config file is sourced as root: verify it before executing anything.
+    [[ ! -L $CONFIG_FILE ]] \
+        || fail "config $CONFIG_FILE must not be a symlink"
+    [[ -f $CONFIG_FILE ]] \
+        || fail "config $CONFIG_FILE is not a regular file"
+
+    local info owner mode
+    info=$(stat -c '%u %a' -- "$CONFIG_FILE" 2>/dev/null \
+        || stat -f '%u %Lp' -- "$CONFIG_FILE" 2>/dev/null) \
+        || fail "cannot stat config: $CONFIG_FILE"
+    read -r owner mode <<<"$info"
+
+    (( owner == EUID )) \
+        || fail "config $CONFIG_FILE must be owned by uid $EUID (found uid $owner)"
+    [[ $mode =~ ^[0-7]{3,4}$ ]] \
+        || fail "cannot determine permissions of config $CONFIG_FILE (mode: $mode)"
+    (( (8#$mode & 077) == 0 )) \
+        || fail "config $CONFIG_FILE has insecure mode $mode (must not be group/world accessible; use 600)"
+
+    if [[ ! -r $CONFIG_FILE ]]; then
+        warn "cannot read config: $CONFIG_FILE (thresholds at defaults)"
         return 0
     fi
 
@@ -283,12 +317,6 @@ load_config() {
     if ! . "$CONFIG_FILE"; then
         warn "cannot read config: $CONFIG_FILE (thresholds at defaults)"
         return 0
-    fi
-
-    local mode
-    mode=$(stat -c '%a' "$CONFIG_FILE" 2>/dev/null || stat -f '%Lp' "$CONFIG_FILE" 2>/dev/null)
-    if [[ -n $mode && $mode != "600" ]]; then
-        warn "config $CONFIG_FILE has mode $mode (recommended: 600)"
     fi
 }
 
@@ -311,14 +339,21 @@ ensure_log_file() {
     local dir group
 
     [[ $OUTPUT_MODE == file ]] || return 0
-    [[ -e $LOG_FILE ]] && return 0
 
-    dir=$(dirname -- "$LOG_FILE")
-    [[ -d $dir ]] || fail "log directory does not exist: $dir"
+    if [[ -L $LOG_FILE ]]; then
+        fail "refusing symlink log file: $LOG_FILE"
+    fi
+    if [[ -e $LOG_FILE && ! -f $LOG_FILE ]]; then
+        fail "log path is not a regular file: $LOG_FILE"
+    fi
 
-    ( umask 027; : >>"$LOG_FILE" ) || fail "cannot create log file: $LOG_FILE"
+    if [[ ! -e $LOG_FILE ]]; then
+        dir=$(dirname -- "$LOG_FILE")
+        [[ -d $dir ]] || fail "log directory does not exist: $dir"
+        ( umask 027; : >>"$LOG_FILE" ) || fail "cannot create log file: $LOG_FILE"
+    fi
+
     chmod 640 "$LOG_FILE" || warn "cannot chmod 640 $LOG_FILE"
-
     if (( EUID == 0 )); then
         group=$(admin_group)
         chown "root:$group" "$LOG_FILE" || warn "cannot chown root:$group $LOG_FILE"
@@ -328,14 +363,22 @@ ensure_log_file() {
 ensure_alert_log() {
     local dir group
 
-    [[ -e $ALERT_LOG ]] && return 0
+    if [[ -L $ALERT_LOG ]]; then
+        warn "refusing symlink alert log: $ALERT_LOG"
+        return 1
+    fi
+    if [[ -e $ALERT_LOG && ! -f $ALERT_LOG ]]; then
+        warn "alert log path is not a regular file: $ALERT_LOG"
+        return 1
+    fi
 
-    dir=$(dirname -- "$ALERT_LOG")
-    [[ -d $dir ]] || { warn "alert log directory does not exist: $dir"; return 1; }
+    if [[ ! -e $ALERT_LOG ]]; then
+        dir=$(dirname -- "$ALERT_LOG")
+        [[ -d $dir ]] || { warn "alert log directory does not exist: $dir"; return 1; }
+        ( umask 027; : >>"$ALERT_LOG" ) || { warn "cannot create alert log: $ALERT_LOG"; return 1; }
+    fi
 
-    ( umask 027; : >>"$ALERT_LOG" ) || { warn "cannot create alert log: $ALERT_LOG"; return 1; }
     chmod 640 "$ALERT_LOG" || warn "cannot chmod 640 $ALERT_LOG"
-
     if (( EUID == 0 )); then
         group=$(admin_group)
         chown "root:$group" "$ALERT_LOG" || warn "cannot chown root:$group $ALERT_LOG"
@@ -614,7 +657,10 @@ report_finding() {
         return 0
     fi
 
-    if (( MAX_ALERTS_PER_HOUR > 0 && ALERTS_THIS_HOUR >= MAX_ALERTS_PER_HOUR )); then
+    # The hourly cap limits WARNING email; CRITICAL findings always send,
+    # still subject to their own cooldown.
+    if [[ $severity != CRITICAL ]] \
+        && (( MAX_ALERTS_PER_HOUR > 0 && ALERTS_THIS_HOUR >= MAX_ALERTS_PER_HOUR )); then
         log_alert WARNING "rate cap reached; suppressed: $summary"
         return 0
     fi
@@ -624,7 +670,9 @@ report_finding() {
 
     subject="[$HOST_SHORT] $severity authwatch: $summary"
     body=$(build_alert_body "$severity" "$rule" "$summary" "$user" "$ip" "$detail")
-    ALERTS_THIS_HOUR=$(( ALERTS_THIS_HOUR + 1 ))
+    if [[ $severity != CRITICAL ]]; then
+        ALERTS_THIS_HOUR=$(( ALERTS_THIS_HOUR + 1 ))
+    fi
     deliver_alert "$subject" "$body"
 }
 
@@ -669,9 +717,13 @@ save_cooldowns() {
     # A dry run must not change persistent state.
     (( ALERT_DRY_RUN )) && return 0
 
+    # Drop expired entries from memory as well as from the file.
+    for key in "${!COOLDOWN[@]}"; do
+        (( COOLDOWN[$key] > NOW )) || unset "COOLDOWN[$key]"
+    done
+
     if ! {
         for key in "${!COOLDOWN[@]}"; do
-            (( COOLDOWN[$key] > NOW )) || continue
             printf '%s\t%s\n' "$key" "${COOLDOWN[$key]}"
         done
     } >"$tmp"; then
@@ -734,6 +786,47 @@ reset_user_failures() {
     unset 'UF_FAIL_START[$key]' 'UF_FAIL_COUNT[$key]'
 }
 
+note_user_attempt() {
+    local user=$1 ip=$2 start=${USER_FAIL_START[$1]:-} ips
+
+    if [[ -z $start ]] || (( NOW - start >= BRUTE_USER_WINDOW )); then
+        USER_FAIL_START[$user]=$NOW
+        USER_FAIL_COUNT[$user]=0
+        USER_FAIL_IPS[$user]=""
+    fi
+    USER_FAIL_COUNT[$user]=$(( ${USER_FAIL_COUNT[$user]:-0} + 1 ))
+
+    ips=${USER_FAIL_IPS[$user]:-}
+    if [[ "|$ips|" != *"|$ip|"* ]]; then
+        USER_FAIL_IPS[$user]=${ips:+$ips|}$ip
+    fi
+}
+
+user_attempt_count() {
+    local user=$1 start=${USER_FAIL_START[$1]:-}
+
+    if [[ -n $start ]] && (( NOW - start < BRUTE_USER_WINDOW )); then
+        printf '%s' "${USER_FAIL_COUNT[$user]:-0}"
+    else
+        printf '0'
+    fi
+}
+
+user_attempt_ip_count() {
+    local user=$1 start=${USER_FAIL_START[$1]:-} ips
+    local -a parts=()
+
+    if [[ -n $start ]] && (( NOW - start < BRUTE_USER_WINDOW )); then
+        ips=${USER_FAIL_IPS[$user]:-}
+        if [[ -n $ips ]]; then
+            IFS='|' read -r -a parts <<<"$ips"
+            printf '%s' "${#parts[@]}"
+            return
+        fi
+    fi
+    printf '0'
+}
+
 note_enumeration() {
     local ip=$1 user=$2 start=${ENUM_START[$1]:-} seen
 
@@ -773,6 +866,10 @@ prune_tracking() {
         (( NOW - UF_FAIL_START[$key] >= SUCCESS_FAIL_WINDOW )) \
             && unset "UF_FAIL_START[$key]" "UF_FAIL_COUNT[$key]"
     done
+    for key in "${!USER_FAIL_START[@]}"; do
+        (( NOW - USER_FAIL_START[$key] >= BRUTE_USER_WINDOW )) \
+            && unset "USER_FAIL_START[$key]" "USER_FAIL_COUNT[$key]" "USER_FAIL_IPS[$key]"
+    done
     for key in "${!ENUM_START[@]}"; do
         (( NOW - ENUM_START[$key] >= ENUM_WINDOW )) \
             && unset "ENUM_START[$key]" "ENUM_COUNT[$key]"
@@ -788,7 +885,7 @@ prune_tracking() {
 # ---------------------------------------------------------------------------
 
 detect_failed_login() {
-    local user=$1 ip=$2 method=$3 ip_count enumeration
+    local user=$1 ip=$2 method=$3 ip_count enumeration user_count source_count
 
     [[ -n $user ]] || return 0
     case "$ip" in ""|unknown|localhost) return 0 ;; esac
@@ -796,12 +893,21 @@ detect_failed_login() {
     note_ip_failure "$ip"
     note_user_failure "$user" "$ip"
     note_enumeration "$ip" "$user"
+    note_user_attempt "$user" "$ip"
 
     ip_count=$(ip_failure_count "$ip")
     if (( ip_count >= BRUTE_IP_COUNT )); then
         report_finding brute-force-ip WARNING \
             "$ip_count failed attempts from $ip" "" "$ip" \
             "$ip_count failed $method attempts came from $ip within $(( BRUTE_IP_WINDOW / 60 )) minutes (latest target: $user)."
+    fi
+
+    user_count=$(user_attempt_count "$user")
+    if (( user_count >= BRUTE_USER_COUNT )); then
+        source_count=$(user_attempt_ip_count "$user")
+        report_finding brute-force-user WARNING \
+            "$user was targeted by $user_count failed attempts" "$user" "" \
+            "$user_count failed $method attempts targeted $user from $source_count address(es) within $(( BRUTE_USER_WINDOW / 60 )) minutes."
     fi
 
     enumeration=$(enumeration_count "$ip")
@@ -835,10 +941,10 @@ detect_successful_login() {
     remember_known_ip "$user" "$ip"
 
     if (( ROOT_LOGIN_ALERTS )) && [[ $user == root ]]; then
-        if [[ $method == password ]]; then
+        if [[ $method == password || $method == keyboard-interactive ]]; then
             report_finding root-login CRITICAL \
-                "root logged in with a password from $ip" root "$ip" \
-                "A password login for root was accepted from $ip. Password logins for root are normally disabled."
+                "root logged in with $method from $ip" root "$ip" \
+                "A $method login for root was accepted from $ip. Password and keyboard-interactive logins for root are normally disabled."
         else
             report_finding root-login WARNING \
                 "root logged in from $ip using $method" root "$ip" \
@@ -932,8 +1038,10 @@ handle_line() {
     local line=$1 user ip hash
     local accepted_publickey='Accepted publickey for ([^ ]+) from ([^ ]+)'
     local accepted_password='Accepted password for ([^ ]+) from ([^ ]+)'
+    local accepted_keyboard='Accepted keyboard-interactive(/pam)? for ([^ ]+) from ([^ ]+)'
     local failed_password='Failed password for (invalid user )?([^ ]+) from ([^ ]+)'
     local failed_publickey='Failed publickey for (invalid user )?([^ ]+) from ([^ ]+)'
+    local failed_keyboard='Failed keyboard-interactive(/pam)? for (invalid user )?([^ ]+) from ([^ ]+)'
 
     now_epoch NOW
 
@@ -952,9 +1060,21 @@ handle_line() {
         return 0
     fi
 
+    # SSH successful keyboard-interactive/PAM login
+    if [[ $line =~ $accepted_keyboard ]]; then
+        handle_ssh_event "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" SUCCESS keyboard-interactive
+        return 0
+    fi
+
     # SSH failed password login (the "invalid user" prefix must be skipped)
     if [[ $line =~ $failed_password ]]; then
         handle_ssh_event "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" FAILED password
+        return 0
+    fi
+
+    # SSH failed keyboard-interactive/PAM login
+    if [[ $line =~ $failed_keyboard ]]; then
+        handle_ssh_event "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" FAILED keyboard-interactive
         return 0
     fi
 
@@ -1005,19 +1125,21 @@ journal_units() {
 
 run_journal_source() {
     local -a args=(-f --since="$JOURNAL_BACKFILL")
-    local -a units=()
-    local unit
+    local -a identifiers=(sshd sshd-auth sshd-session su sudo login systemd-logind)
+    local identifier units
 
     command -v journalctl >/dev/null 2>&1 || fail "journalctl not found"
 
-    mapfile -t units < <(journal_units)
-    (( ${#units[@]} > 0 )) || fail "no SSH or logind units found in the journal"
+    units=$(journal_units)
+    [[ -n $units ]] || fail "no SSH or logind units found in the journal"
 
-    for unit in "${units[@]}"; do
-        args+=(-u "$unit")
+    # Match syslog identifiers rather than units: su/sudo/login run in
+    # per-session scopes, so a unit filter would miss their PAM events.
+    for identifier in "${identifiers[@]}"; do
+        args+=(-t "$identifier")
     done
 
-    info "watching journal units: ${units[*]}"
+    info "watching journal identifiers: ${identifiers[*]}"
     journalctl "${args[@]}" | read_lines
 }
 
@@ -1037,7 +1159,7 @@ run_authlog_source() {
     log=$(auth_log_file) || fail "neither /var/log/auth.log nor /var/log/secure exists"
 
     info "watching $log"
-    tail -F -- "$log" | read_lines
+    tail -n "$AUTHLOG_BACKFILL_LINES" -F -- "$log" | read_lines
 }
 
 find_event_source() {
@@ -1082,7 +1204,30 @@ main() {
     # Restrictive default permissions for state files and logs we create.
     umask 077
 
+    # Remember CLI/runtime options so config assignments cannot override them.
+    local cli_source=$SOURCE cli_output=$OUTPUT_MODE cli_log=$LOG_FILE
+    local cli_alert_log=$ALERT_LOG cli_config=$CONFIG_FILE cli_state=$STATE_DIR
+    local cli_lock=$LOCK_FILE cli_alerts=$ALERTS_ENABLED
+    local cli_dry_run=$ALERT_DRY_RUN cli_lock_enabled=$LOCK_ENABLED
+    local cli_test_alert=$TEST_ALERT
+    local -a cli_key_dirs=("${KEY_DIRS[@]}")
+
     load_config
+
+    SOURCE=$cli_source
+    OUTPUT_MODE=$cli_output
+    LOG_FILE=$cli_log
+    ALERT_LOG=$cli_alert_log
+    CONFIG_FILE=$cli_config
+    STATE_DIR=$cli_state
+    LOCK_FILE=$cli_lock
+    ALERTS_ENABLED=$cli_alerts
+    ALERT_DRY_RUN=$cli_dry_run
+    LOCK_ENABLED=$cli_lock_enabled
+    TEST_ALERT=$cli_test_alert
+    KEY_DIRS=("${cli_key_dirs[@]}")
+
+    validate_config
     validate_tunables
 
     if (( TEST_ALERT )); then

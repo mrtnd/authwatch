@@ -8,6 +8,7 @@ alerts through the [Brevo](https://www.brevo.com/) transactional API.
 - **Detection** — brute force, success after failures, username probing,
   unknown public keys, new addresses, root logins.
 - **Alerting** — one email per finding, with cooldowns and an hourly cap.
+  CRITICAL findings always send, even when the hourly cap is reached.
 - **No local MTA** — sends directly through the Brevo transactional API with
   `curl` + `jq`.
 
@@ -30,7 +31,9 @@ Both are now a single `authwatch.sh` with a `--source` switch.
 | --- | --- | --- | --- |
 | SSH public key accepted | `SSH` | `SUCCESS` | `publickey` (+ `KeyHash`) |
 | SSH password accepted | `SSH` | `SUCCESS` | `password` |
+| SSH keyboard-interactive accepted | `SSH` | `SUCCESS` | `keyboard-interactive` |
 | SSH password rejected | `SSH` | `FAILED` | `password` |
+| SSH keyboard-interactive rejected | `SSH` | `FAILED` | `keyboard-interactive` |
 | SSH public key rejected | `SSH` | `FAILED` | `publickey` |
 | PAM authentication failure | `PAM` | `FAILED` | `pam` |
 | Local logind session opened | `LOGIN` | `SUCCESS` | `session` |
@@ -39,6 +42,11 @@ Both are now a single `authwatch.sh` with a `--source` switch.
 PAM failures are audited but do not feed the brute-force counters: sshd already
 logs its own `Failed password` line for the same attempt, and counting both
 would double every failure.
+
+Keyboard-interactive covers clients that authenticate through PAM (common when
+`PasswordAuthentication no` is set). Journal mode filters by syslog identifier
+(`sshd`, `sshd-auth`, `sshd-session`, `su`, `sudo`, `login`, `systemd-logind`),
+so local `su`/`sudo` PAM lines are captured as well.
 
 ## What triggers an alert
 
@@ -51,9 +59,10 @@ as a `FINDING` line and emailed once (subject to cooldown and rate cap).
 | `key-unknown` | CRITICAL | Publickey login accepted, but the key is not in a readable `authorized_keys` | — |
 | `key-unverified` | WARNING | Publickey login accepted and the key could not be checked (no fingerprint or no readable key file) | — |
 | `brute-force-ip` | WARNING | Many failed attempts from one IP | ≥20 in 300 s |
+| `brute-force-user` | WARNING | Many failed attempts against one username from any address | ≥20 in 600 s |
 | `user-enumeration` | WARNING | Many distinct usernames tried from one IP | ≥20 in 600 s |
 | `new-ip` | WARNING | First successful login for a user from an address never seen before | on |
-| `root-login` | CRITICAL / WARNING | Successful root login: password (CRITICAL) or key (WARNING) | on |
+| `root-login` | CRITICAL / WARNING | Successful root login: password or keyboard-interactive (CRITICAL) or key (WARNING) | on |
 
 Defaults live in `/etc/authwatch.conf` (see Configuration).
 
@@ -84,9 +93,9 @@ code; it probes both unit names and both auth-log paths.
 
 | Platform | Event source | Status |
 | --- | --- | --- |
-| Debian 10+, Ubuntu 18.04+ | journal (`ssh.service`) or `/var/log/auth.log` | supported |
-| RHEL/CentOS/Rocky/Alma 8+, Fedora | journal (`sshd.service`) or `/var/log/secure` | supported |
-| RHEL/CentOS 7 | journal (`sshd.service`) or `/var/log/secure` | supported; systemd 219 handled |
+| Debian 10+, Ubuntu 18.04+ | journal (`sshd` identifier) or `/var/log/auth.log` | supported |
+| RHEL/CentOS/Rocky/Alma 8+, Fedora | journal (`sshd` identifier) or `/var/log/secure` | supported |
+| RHEL/CentOS 7 | journal (`sshd` identifier) or `/var/log/secure` | supported; systemd 219 handled |
 | openSUSE/SLES, Arch | journal | expected to work, not exercised here |
 | Alpine, Devuan, Void, Gentoo/OpenRC, NixOS | — | not supported without adaptation |
 
@@ -159,9 +168,11 @@ authwatch.sh --test-alert
 
 ## Configuration
 
-`/etc/authwatch.conf` is a shell fragment sourced by the daemon. Keep it
-`root:root`, mode `600`; the script warns if it is group/world readable. Missing
-config is allowed (thresholds at defaults, alerts disabled).
+`/etc/authwatch.conf` is a shell fragment sourced by the daemon. It must be a
+regular file owned by the user running authwatch (root for the unit) and must
+not be group/world accessible (use mode `600`); an unsafe config is rejected
+before it is sourced. Missing config is allowed (thresholds at defaults, alerts
+disabled). CLI options always take precedence over config assignments.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -171,14 +182,17 @@ config is allowed (thresholds at defaults, alerts disabled).
 | `RECIPIENT_EMAIL` | — | Alert recipient |
 | `BRUTE_IP_COUNT` | `20` | Failed attempts from one IP that trigger an alert |
 | `BRUTE_IP_WINDOW` | `300` | Seconds for the brute-force window |
+| `BRUTE_USER_COUNT` | `20` | Failed attempts against one username from any address that trigger an alert |
+| `BRUTE_USER_WINDOW` | `600` | Seconds for the per-username brute-force window |
 | `FAILS_BEFORE_SUCCESS` | `5` | Failures for a user+IP that make the next success critical |
 | `SUCCESS_FAIL_WINDOW` | `600` | Seconds for the failure-then-success window |
 | `ENUM_USER_COUNT` | `20` | Distinct usernames from one IP that trigger an alert |
 | `ENUM_WINDOW` | `600` | Seconds for the username-probing window |
 | `ALERT_COOLDOWN` | `1800` | Seconds before the same rule+user+IP can email again (`0` = off) |
-| `MAX_ALERTS_PER_HOUR` | `6` | Hourly email cap (`0` = unlimited) |
+| `MAX_ALERTS_PER_HOUR` | `6` | Hourly cap for WARNING email; CRITICAL always sends (`0` = unlimited) |
 | `NEW_IP_ALERTS` | `1` | Alert on a user's first login from a new address |
 | `ROOT_LOGIN_ALERTS` | `1` | Alert on successful root logins |
+| `AUTHLOG_BACKFILL_LINES` | `0` | Lines replayed from the auth log when authlog mode starts |
 
 If `BREVO_API_KEY`, `SENDER_EMAIL` or `RECIPIENT_EMAIL` is empty, or `curl`/`jq`
 is missing, alerting is disabled with a warning at startup — detection and the
@@ -188,6 +202,8 @@ audit trail continue.
 
 - **One email per finding.** A sustained attack produces one email per
   `rule+user+IP` per `ALERT_COOLDOWN`, capped at `MAX_ALERTS_PER_HOUR`.
+  CRITICAL findings ignore the hourly cap (their cooldown still applies), so a
+  burst of WARNINGs cannot silence a compromise alert.
 - **Suppressed alerts are still findings.** The `FINDING` line is always
   journaled, even when cooling down, rate-limited or running with
   `--no-alerts`.
@@ -345,7 +361,7 @@ flowchart TD
     R --> S{"event"}
     S -->|SSH publickey success| T["key-unknown / key-unverified"]
     S -->|SSH success| U["success-after-failures<br/>new-ip / root-login"]
-    S -->|SSH failure| V["brute-force-ip<br/>user-enumeration"]
+    S -->|SSH failure| V["brute-force-ip<br/>brute-force-user<br/>user-enumeration"]
     T --> F["report_finding"]
     U --> F
     V --> F
@@ -359,8 +375,9 @@ flowchart TD
 ### Startup order
 
 1. `parse_args` / `validate_config` — CLI only, no side effects.
-2. `load_config` — sources `/etc/authwatch.conf`, warns on missing config or
-   loose permissions; `validate_tunables` rejects invalid numbers.
+2. `load_config` / `validate_tunables` — validates ownership and permissions
+   of `/etc/authwatch.conf`, sources it (missing config is allowed), restores
+   CLI options, and rejects invalid numbers.
 3. `init_alerting` — sets the host name and disables email with a warning if
    credentials or `curl`/`jq` are missing.
 4. `ensure_state_dir` / `ensure_log_file` — `700`/`640` permissions.
@@ -381,7 +398,9 @@ soon as one matches, so each line costs one pass instead of the previous six
 | --- | --- |
 | `Accepted publickey for USER from IP` | `SSH SUCCESS publickey`, key hash looked up |
 | `Accepted password for USER from IP` | `SSH SUCCESS password` |
+| `Accepted keyboard-interactive[/pam] for USER from IP` | `SSH SUCCESS keyboard-interactive` |
 | `Failed password for [invalid user ]USER from IP` | `SSH FAILED password` (user, not `invalid`) |
+| `Failed keyboard-interactive[/pam] for [invalid user ]USER from IP` | `SSH FAILED keyboard-interactive` |
 | `Failed publickey for [invalid user ]USER from IP` | `SSH FAILED publickey` |
 | `... authentication failure ... user=U rhost=IP` | `PAM FAILED pam` |
 | `New session N of user U` | `LOGIN SUCCESS session` |
@@ -418,8 +437,11 @@ same user do not re-fork `ssh-keygen`.
 - **Hardcoded `/home/martin`, `/home/jump` paths removed.** They could never
   match anything, because the loop appended the username to a path that already
   ended in `authorized_keys`. Use `--key-dir` for custom key stores.
-- **Both `ssh.service` and `sshd.service` are probed**, so the journal backend
-  also works on RHEL/CentOS.
+- **The journal backend matches syslog identifiers, not units.** `sshd`,
+  `sshd-auth`, `sshd-session`, `su`, `sudo`, `login` and `systemd-logind` are
+  followed, so `su`/`sudo` PAM events in per-session scopes are no longer
+  missed. The `ssh.service`/`sshd.service` unit check only decides whether the
+  journal is usable, so the backend still works on RHEL/CentOS.
 - **`pidof` replaced with `flock`**; the systemd unit now uses
   `Restart=on-failure` + `RestartSec=5s` instead of `Restart=always`, so a
   misconfiguration no longer produces a tight restart loop.
@@ -459,14 +481,11 @@ If you prefer `/var/log/authwatch.log`, remove `--output stdout` from
     missingok
     notifempty
     create 640 root adm
-    postrotate
-        systemctl try-restart authwatch >/dev/null 2>&1 || true
-    endscript
 }
 ```
 
-The restart is needed because the daemon holds the audit file open in append
-mode. `tail -F` handles rotation of the source auth log itself.
+No restart is needed because each record reopens the audit file for append.
+`tail -F` handles rotation of the source auth log itself.
 
 ### Troubleshooting
 
@@ -477,8 +496,8 @@ mode. `tail -F` handles rotation of the source auth log itself.
 | `alerting disabled: ... must be set` | Brevo credentials missing in `/etc/authwatch.conf`. |
 | `alerting disabled: curl/jq not found` | Install the dependency. |
 | `test alert delivery failed` | API key, verified sender, or network; see the alert log. |
-| `WARNING: config ... has mode ...` | `chmod 600 /etc/authwatch.conf`. |
-| Finding in journal but no email | Cooldown, hourly cap, `--no-alerts` or `--alert-dry-run`. |
+| `config ... has insecure mode` / ownership error | `chown root:root /etc/authwatch.conf && chmod 600 /etc/authwatch.conf`. |
+| Finding in journal but no email | Cooldown, hourly cap (WARNING only), `--no-alerts` or `--alert-dry-run`. |
 | `another instance is already running` | Stale service plus a manual run; stop one. |
 | `KeyHash: N/A` on every login | Key file location not covered; add `--key-dir`. |
 
