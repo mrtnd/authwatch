@@ -29,7 +29,7 @@ Both are now a single `authwatch.sh` with a `--source` switch.
 ## Overview
 
 ```mermaid
-flowchart LR
+flowchart TD
     subgraph Sources
         J["systemd journal<br/>sshd, su, sudo, login, logind"]
         A["auth.log or secure"]
