@@ -9,14 +9,14 @@
 #   stdin     read events from standard input (for testing and backfills)
 #
 # Detection runs in-process. Findings are written to the journal and emailed
-# through the Brevo transactional API.
+# through the shared brevo-alert command (Brevo transactional API).
 #
 # Usage:
 #   authwatch.sh [options]
 #   authwatch.sh --source stdin --alert-dry-run < sample.log
 #   authwatch.sh --test-alert
 #
-# Requires bash 4.2+, root, and curl + jq for email delivery.
+# Requires bash 4.2+, root, and the shared brevo-alert command for delivery.
 # See README.md for configuration, detection rules and the log format.
 
 set -uo pipefail
@@ -31,7 +31,6 @@ fi
 # ---------------------------------------------------------------------------
 
 readonly DEFAULT_LOG_FILE="/var/log/authwatch.log"
-readonly DEFAULT_ALERT_LOG="/var/log/authwatch-alerts.log"
 readonly DEFAULT_CONFIG_FILE="/etc/authwatch.conf"
 readonly DEFAULT_STATE_DIR="/var/lib/authwatch"
 readonly DEFAULT_LOCK_FILE="/run/authwatch.lock"
@@ -68,17 +67,13 @@ NEW_IP_ALERTS=1             # alert on a user's first login from a new address
 ROOT_LOGIN_ALERTS=1         # alert on successful root logins
 AUTHLOG_BACKFILL_LINES=0    # lines replayed by tail when authlog mode starts
 
-# Brevo settings, filled in by load_config().
-BREVO_API_KEY=""
-SENDER_EMAIL=""
-SENDER_NAME=""
-RECIPIENT_EMAIL=""
+# Shared delivery command; override the path for tests with BREVO_ALERT_BIN.
+ALERT_BIN="${BREVO_ALERT_BIN:-brevo-alert}"
 
 # Runtime options.
 SOURCE="auto"
 OUTPUT_MODE="file"
 LOG_FILE="$DEFAULT_LOG_FILE"
-ALERT_LOG="$DEFAULT_ALERT_LOG"
 CONFIG_FILE="$DEFAULT_CONFIG_FILE"
 STATE_DIR="$DEFAULT_STATE_DIR"
 LOCK_FILE="$DEFAULT_LOCK_FILE"
@@ -149,12 +144,11 @@ Options:
   --output MODE        file (default) or stdout
   --key-dir DIR        Directory with per-user authorized_keys files (repeatable,
                        replaces the default list)
-  --config PATH        Alert/detection config (default: /etc/authwatch.conf)
+  --config PATH        Detection tuning config (default: /etc/authwatch.conf)
   --state-dir PATH     Baseline and cooldown state (default: /var/lib/authwatch)
-  --alert-log PATH     Delivery log (default: /var/log/authwatch-alerts.log)
   --no-alerts          Detect and journal findings, but send no email
   --alert-dry-run      Print alert emails instead of sending them
-  --test-alert         Send a test email and exit
+  --test-alert         Send a test email through brevo-alert and exit
   --no-lock            Skip the single-instance lock (one-off/backfill runs)
   -h, --help           Show this help
 
@@ -200,11 +194,6 @@ parse_args() {
             --state-dir)
                 [[ -n ${2:-} ]] || fail "--state-dir requires a value"
                 STATE_DIR="$2"
-                shift 2
-                ;;
-            --alert-log)
-                [[ -n ${2:-} ]] || fail "--alert-log requires a value"
-                ALERT_LOG="$2"
                 shift 2
                 ;;
             --no-alerts)
@@ -360,31 +349,6 @@ ensure_log_file() {
     fi
 }
 
-ensure_alert_log() {
-    local dir group
-
-    if [[ -L $ALERT_LOG ]]; then
-        warn "refusing symlink alert log: $ALERT_LOG"
-        return 1
-    fi
-    if [[ -e $ALERT_LOG && ! -f $ALERT_LOG ]]; then
-        warn "alert log path is not a regular file: $ALERT_LOG"
-        return 1
-    fi
-
-    if [[ ! -e $ALERT_LOG ]]; then
-        dir=$(dirname -- "$ALERT_LOG")
-        [[ -d $dir ]] || { warn "alert log directory does not exist: $dir"; return 1; }
-        ( umask 027; : >>"$ALERT_LOG" ) || { warn "cannot create alert log: $ALERT_LOG"; return 1; }
-    fi
-
-    chmod 640 "$ALERT_LOG" || warn "cannot chmod 640 $ALERT_LOG"
-    if (( EUID == 0 )); then
-        group=$(admin_group)
-        chown "root:$group" "$ALERT_LOG" || warn "cannot chown root:$group $ALERT_LOG"
-    fi
-}
-
 ensure_state_dir() {
     mkdir -p -- "$STATE_DIR" || fail "cannot create state directory: $STATE_DIR"
     chmod 700 "$STATE_DIR" || warn "cannot chmod 700 $STATE_DIR"
@@ -518,47 +482,17 @@ emit_record() {
 # Alert delivery (Brevo transactional API)
 # ---------------------------------------------------------------------------
 
-log_alert() {
-    local level=$1 message=$2 ts
-    now_text ts
-
-    if (( ALERT_DRY_RUN )); then
-        printf '%s %s: %s\n' "$ts" "$level" "$message" >&2
-        return 0
-    fi
-
-    if ! printf '%s %s: %s\n' "$ts" "$level" "$message" >>"$ALERT_LOG"; then
-        printf '%s %s: %s\n' "$ts" "$level" "$message" >&2
-    fi
-}
-
 init_alerting() {
     HOST_SHORT=$(hostname -s 2>/dev/null || uname -n)
     HOST_SHORT=${HOST_SHORT%%.*}
-    SENDER_NAME=${SENDER_NAME:-$HOST_SHORT}
 
-    (( ALERT_DRY_RUN )) && return 0
-    (( ALERTS_ENABLED )) || return 0
+    (( ALERT_DRY_RUN || ALERTS_ENABLED )) || return 0
 
-    if [[ -z $BREVO_API_KEY || -z $SENDER_EMAIL || -z $RECIPIENT_EMAIL ]]; then
+    if ! command -v "$ALERT_BIN" >/dev/null 2>&1; then
+        (( ALERT_DRY_RUN )) && return 0
         ALERTS_ENABLED=0
-        warn "alerting disabled: BREVO_API_KEY, SENDER_EMAIL and RECIPIENT_EMAIL must be set in $CONFIG_FILE"
-        return 0
+        warn "alerting disabled: shared delivery command '$ALERT_BIN' not found in PATH (install brevo-alert)"
     fi
-
-    if ! command -v curl >/dev/null 2>&1; then
-        ALERTS_ENABLED=0
-        warn "alerting disabled: curl not found"
-        return 0
-    fi
-
-    if ! command -v jq >/dev/null 2>&1; then
-        ALERTS_ENABLED=0
-        warn "alerting disabled: jq not found"
-        return 0
-    fi
-
-    ensure_alert_log || ALERTS_ENABLED=0
 }
 
 # Build the alert body. Echoes the text.
@@ -575,61 +509,38 @@ build_alert_body() {
     if [[ -n $detail ]]; then
         printf '%s\n\n' "$detail"
     fi
-    printf '(Automatic message from authwatch.sh — log: %s)\n' "$ALERT_LOG"
+    printf '(Automatic message from authwatch.sh on %s)\n' "$HOST_SHORT"
 }
 
-# POST one email through the Brevo transactional API.
-send_brevo_email() {
-    local subject=$1 body=$2 payload response rc
-
-    payload=$(jq -nc \
-        --arg name "$SENDER_NAME" \
-        --arg sender "$SENDER_EMAIL" \
-        --arg to "$RECIPIENT_EMAIL" \
-        --arg subject "$subject" \
-        --arg body "$body" \
-        '{sender:{name:$name,email:$sender},to:[{email:$to}],subject:$subject,textContent:$body}') \
-        || { log_alert ERROR "jq failed to build the Brevo payload"; return 1; }
-
-    # Pass the API key through curl's config stream so it never appears in the
-    # process argument list (which local users can read via /proc).
-    response=$(curl -sS --max-time 20 \
-        --config <(printf 'header = "api-key: %s"\n' "$BREVO_API_KEY") \
-        -X POST "https://api.brevo.com/v3/smtp/email" \
-        -H "accept: application/json" \
-        -H "content-type: application/json" \
-        -d "$payload" 2>&1); rc=$?
-
-    if (( rc == 0 )) && [[ $response == *'"messageId"'* ]]; then
-        return 0
-    fi
-
-    log_alert ERROR "Brevo send failed (curl rc=$rc): $response"
-    return 1
-}
-
-# Deliver one alert email (or print it in dry-run mode).
+# Deliver one alert email through the shared brevo-alert command.
 deliver_alert() {
-    local subject=$1 body=$2
+    local subject=$1 body=$2 rc
 
     if (( ALERT_DRY_RUN )); then
-        printf '%s\n' "--- ALERT (dry run): email not sent ---"
-        printf 'To: %s\nSubject: %s\n\n%s\n' \
-            "${RECIPIENT_EMAIL:-<unset>}" "$subject" "$body"
+        if ! command -v "$ALERT_BIN" >/dev/null 2>&1; then
+            warn "delivery skipped: shared delivery command '$ALERT_BIN' not found"
+            return 1
+        fi
+        printf '%s\n' "$body" | "$ALERT_BIN" --subject "$subject" --dry-run
+        rc=$?
+    else
+        if (( ! ALERTS_ENABLED )); then
+            warn "alerts disabled; not sending: $subject"
+            return 1
+        fi
+        if ! command -v "$ALERT_BIN" >/dev/null 2>&1; then
+            warn "delivery failed: shared delivery command '$ALERT_BIN' not found"
+            return 1
+        fi
+        printf '%s\n' "$body" | "$ALERT_BIN" --subject "$subject"
+        rc=$?
+    fi
+
+    if (( rc == 0 )); then
         return 0
     fi
 
-    if (( ! ALERTS_ENABLED )); then
-        warn "alerts disabled; not sending: $subject"
-        return 1
-    fi
-
-    if send_brevo_email "$subject" "$body"; then
-        log_alert INFO "sent: $subject"
-        return 0
-    fi
-
-    log_alert ERROR "delivery failed: $subject"
+    warn "delivery failed: $subject (brevo-alert rc=$rc)"
     return 1
 }
 
@@ -661,7 +572,7 @@ report_finding() {
     # still subject to their own cooldown.
     if [[ $severity != CRITICAL ]] \
         && (( MAX_ALERTS_PER_HOUR > 0 && ALERTS_THIS_HOUR >= MAX_ALERTS_PER_HOUR )); then
-        log_alert WARNING "rate cap reached; suppressed: $summary"
+        warn "rate cap reached; suppressed: $summary"
         return 0
     fi
 
@@ -1184,16 +1095,15 @@ find_event_source() {
 # ---------------------------------------------------------------------------
 
 run_test_alert() {
-    local body
+    local -a args=(--test)
 
-    now_epoch NOW
-    init_alerting
+    (( ALERTS_ENABLED || ALERT_DRY_RUN )) \
+        || fail "alerts disabled; cannot send test alert"
+    command -v "$ALERT_BIN" >/dev/null 2>&1 \
+        || fail "shared delivery command '$ALERT_BIN' not found in PATH (install brevo-alert)"
+    (( ALERT_DRY_RUN )) && args+=(--dry-run)
 
-    body=$(build_alert_body INFO test-alert \
-        "test alert from authwatch.sh on $HOST_SHORT" "" "" \
-        "If you received this, the Brevo settings in $CONFIG_FILE work.")
-    deliver_alert "[$HOST_SHORT] authwatch test" "$body" \
-        || fail "test alert delivery failed"
+    "$ALERT_BIN" "${args[@]}" || fail "test alert delivery failed"
     info "test alert processed"
 }
 
@@ -1206,7 +1116,7 @@ main() {
 
     # Remember CLI/runtime options so config assignments cannot override them.
     local cli_source=$SOURCE cli_output=$OUTPUT_MODE cli_log=$LOG_FILE
-    local cli_alert_log=$ALERT_LOG cli_config=$CONFIG_FILE cli_state=$STATE_DIR
+    local cli_alert_bin=$ALERT_BIN cli_config=$CONFIG_FILE cli_state=$STATE_DIR
     local cli_lock=$LOCK_FILE cli_alerts=$ALERTS_ENABLED
     local cli_dry_run=$ALERT_DRY_RUN cli_lock_enabled=$LOCK_ENABLED
     local cli_test_alert=$TEST_ALERT
@@ -1217,7 +1127,7 @@ main() {
     SOURCE=$cli_source
     OUTPUT_MODE=$cli_output
     LOG_FILE=$cli_log
-    ALERT_LOG=$cli_alert_log
+    ALERT_BIN=$cli_alert_bin
     CONFIG_FILE=$cli_config
     STATE_DIR=$cli_state
     LOCK_FILE=$cli_lock

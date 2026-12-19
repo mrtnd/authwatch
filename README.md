@@ -9,8 +9,9 @@ alerts through the [Brevo](https://www.brevo.com/) transactional API.
   unknown public keys, new addresses, root logins.
 - **Alerting** — one email per finding, with cooldowns and an hourly cap.
   CRITICAL findings always send, even when the hourly cap is reached.
-- **No local MTA** — sends directly through the Brevo transactional API with
-  `curl` + `jq`.
+- **No local MTA** — email is handed to the shared `brevo-alert` command,
+  which posts to the Brevo transactional API; credentials are configured in
+  `/etc/brevo-alert/brevo.env` for all consumers.
 
 The shipped systemd unit logs records to **systemd-journald**
 (`journalctl -u authwatch`), so rotation, retention and access control come
@@ -45,8 +46,8 @@ flowchart LR
 
     subgraph Outputs
         L["journald, log file<br/>or stdout"]
-        AL["alert log"]
-        M["Brevo email"]
+        AL["brevo-alert --subject"]
+        M["Brevo email<br/>+ shared delivery log"]
         ST["state directory<br/>known IPs + cooldowns"]
     end
 
@@ -56,8 +57,8 @@ flowchart LR
     P --> R --> L
     P --> D --> F --> C
     C -->|suppressed| L
-    C -->|allowed| M
-    M --> AL
+    C -->|allowed| AL
+    AL --> M
     D <--> ST
     C --> ST
 ```
@@ -117,7 +118,8 @@ journalctl -u authwatch -g 'FINDING severity=CRITICAL'
 
 - Linux with bash 4.2 or newer.
 - `root` (journal access, `/run` lock, state and log writes).
-- `curl` and `jq` for email delivery.
+- `brevo-alert` on `PATH`, installed and configured with
+  `/etc/brevo-alert/brevo.env` (it supplies the HTTPS/curl + jq transport).
 - One event source: `journalctl` (systemd) or `/var/log/auth.log` /
   `/var/log/secure`.
 - `ssh-keygen` (openssh-client) for resolving key fingerprints.
@@ -137,26 +139,31 @@ code; it probes both unit names and both auth-log paths.
 | Alpine, Devuan, Void, Gentoo/OpenRC, NixOS | — | not supported without adaptation |
 
 On non-systemd systems there is no `journalctl`; `--source authlog` can work only
-if a compatible auth log exists and `bash`, `getent`, `flock`, `curl` and `jq`
-are installed. Non-FHS distributions such as NixOS need path changes.
+if a compatible auth log exists and `bash`, `getent`, `flock` and (for alerts)
+`brevo-alert` are installed. Non-FHS distributions such as NixOS need path
+changes.
 
 SELinux is not specially handled. The shipped unit runs as root and can write
-`/var/lib/authwatch` and `/var/log/authwatch-alerts.log` under the default
-unconfined service domain; a confined/custom policy needs matching rules.
+state and `/var/log/authwatch.log` and execute `brevo-alert` (which writes
+`/var/log/brevo-alert.log`) under the default unconfined service domain; a
+confined/custom policy needs matching rules.
 
 ## Installation
 
 ```bash
+# 0. Shared delivery command (install from the brevo-alert repo first):
+#    /usr/local/bin/brevo-alert + /etc/brevo-alert/brevo.env (600 root)
+
 # 1. Dependencies
-apt install curl jq openssh-client       # Debian/Ubuntu
-# dnf install curl jq openssh-clients    # RHEL/CentOS (jq may need EPEL on older releases)
+apt install openssh-client               # Debian/Ubuntu
+# dnf install openssh-clients            # RHEL/CentOS
 
 # 2. Files
 install -m 755 authwatch.sh /usr/local/bin/authwatch.sh
 install -m 644 authwatch.service /etc/systemd/system/authwatch.service
 install -D -m 644 README.md /usr/local/share/doc/authwatch/README.md
 
-# 3. Alert configuration (edit your Brevo details)
+# 3. Detection tuning (no credentials; defaults are fine for most hosts)
 install -m 600 config.example.conf /etc/authwatch.conf
 $EDITOR /etc/authwatch.conf
 
@@ -164,12 +171,14 @@ $EDITOR /etc/authwatch.conf
 systemctl daemon-reload
 systemctl enable --now authwatch
 
-# 5. Prove email works
+# 5. Prove email works (delegates to brevo-alert --test)
 authwatch.sh --test-alert
 ```
 
-If Brevo is already configured elsewhere on this host, reuse those values in
-`/etc/authwatch.conf`; otherwise copy them from the Brevo dashboard.
+Brevo credentials, sender and recipient are configured only in
+`/etc/brevo-alert/brevo.env`, shared with the other alert producers on the
+host. If `brevo-alert` is missing, authwatch still writes the audit trail and
+`FINDING` lines but disables email with a warning.
 
 Check the daemon:
 
@@ -205,18 +214,20 @@ authwatch.sh --test-alert
 
 ## Configuration
 
-`/etc/authwatch.conf` is a shell fragment sourced by the daemon. It must be a
-regular file owned by the user running authwatch (root for the unit) and must
-not be group/world accessible (use mode `600`); an unsafe config is rejected
-before it is sourced. Missing config is allowed (thresholds at defaults, alerts
-disabled). CLI options always take precedence over config assignments.
+`/etc/authwatch.conf` holds detection tunables only and is a shell fragment
+sourced by the daemon. It must be a regular file owned by the user running
+authwatch (root for the unit) and must not be group/world accessible (use mode
+`600`); an unsafe config is rejected before it is sourced. Missing config is
+allowed (thresholds at defaults; delivery is controlled by `--no-alerts`,
+`--alert-dry-run`, and the shared command). CLI options always take precedence
+over config assignments.
+
+Brevo delivery settings (`BREVO_API_KEY`, `BREVO_SENDER_EMAIL`,
+`ALERT_RECIPIENT_EMAIL`, optional `BREVO_SENDER_NAME`) live in
+`/etc/brevo-alert/brevo.env` and are owned by `brevo-alert`.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `BREVO_API_KEY` | — | Brevo API key (`xkeysib-...`) |
-| `SENDER_EMAIL` | — | Verified sender address |
-| `SENDER_NAME` | hostname | Sender display name |
-| `RECIPIENT_EMAIL` | — | Alert recipient |
 | `BRUTE_IP_COUNT` | `20` | Failed attempts from one IP that trigger an alert |
 | `BRUTE_IP_WINDOW` | `300` | Seconds for the brute-force window |
 | `BRUTE_USER_COUNT` | `20` | Failed attempts against one username from any address that trigger an alert |
@@ -231,9 +242,10 @@ disabled). CLI options always take precedence over config assignments.
 | `ROOT_LOGIN_ALERTS` | `1` | Alert on successful root logins |
 | `AUTHLOG_BACKFILL_LINES` | `0` | Lines replayed from the auth log when authlog mode starts |
 
-If `BREVO_API_KEY`, `SENDER_EMAIL` or `RECIPIENT_EMAIL` is empty, or `curl`/`jq`
-is missing, alerting is disabled with a warning at startup — detection and the
-audit trail continue.
+If `brevo-alert` is not on `PATH`, alerting is disabled with a warning at
+startup — detection and the audit trail continue. Shared configuration or
+transport errors from `brevo-alert` (exit status 2 or 1) are logged as delivery
+failures; they never stop the daemon.
 
 ## Alert delivery
 
@@ -244,11 +256,14 @@ audit trail continue.
 - **Suppressed alerts are still findings.** The `FINDING` line is always
   journaled, even when cooling down, rate-limited or running with
   `--no-alerts`.
-- **Delivery failures never stop monitoring.** The failed send is logged to the
-  alert log and the daemon continues. The record was already written, and
-  journald buffers events while a send is in flight.
-- **Dry run** — `--alert-dry-run` prints the full email instead of sending it and
-  writes no persistent state (baselines and cooldowns are untouched).
+- **Delivery failures never stop monitoring.** The failed send is reported to
+  stderr/journald, details are appended by `brevo-alert` to
+  `/var/log/brevo-alert.log`, and the daemon continues. The record was already
+  written, and journald buffers events while a send is in flight.
+- **Dry run** — `--alert-dry-run` calls `brevo-alert --subject ... --dry-run`,
+  which prints the full email instead of sending it, and writes no persistent
+  state (baselines and cooldowns are untouched, and the shared log is not
+  touched).
 
 Subject and body:
 
@@ -266,24 +281,14 @@ alice succeeded after 6 failed attempts from 203.0.113.5
 
 6 failed attempts from 203.0.113.5 were followed by a successful publickey login for alice within 10 minutes.
 
-(Automatic message from authwatch.sh — log: /var/log/authwatch-alerts.log)
+(Automatic message from authwatch.sh on debian)
 ```
 
-Delivery results and rate-limit suppression are appended to
-`/var/log/authwatch-alerts.log` (`640`, root and the first admin group that
-exists). Rotate it with logrotate; no restart is needed because each write opens
-the file:
-
-```
-/var/log/authwatch-alerts.log {
-    weekly
-    rotate 12
-    compress
-    missingok
-    notifempty
-    create 640 root adm
-}
-```
+Delivery results and failures are appended by `brevo-alert` to
+`/var/log/brevo-alert.log` (mode `600`, root:root), rotated by
+`/etc/logrotate.d/brevo-alert` installed with the shared tool. Authwatch does
+not write a separate alert log. Failure detail from the Brevo API is in that
+shared log; authwatch logs rate-limit suppression in its own audit output.
 
 ## Usage
 
@@ -295,12 +300,11 @@ authwatch.sh [options]
   --output MODE        file (default) or stdout
   --key-dir DIR        Directory with per-user authorized_keys files (repeatable,
                        replaces the default list)
-  --config PATH        Alert/detection config (default: /etc/authwatch.conf)
+  --config PATH        Detection tuning config (default: /etc/authwatch.conf)
   --state-dir PATH     Baseline and cooldown state (default: /var/lib/authwatch)
-  --alert-log PATH     Delivery log (default: /var/log/authwatch-alerts.log)
   --no-alerts          Detect and journal findings, but send no email
-  --alert-dry-run      Print alert emails instead of sending them
-  --test-alert         Send a test email and exit
+  --alert-dry-run      Print alert emails (via brevo-alert --dry-run)
+  --test-alert         Send a test email through brevo-alert and exit
   --no-lock            Skip the single-instance lock (one-off/backfill runs)
   -h, --help           Show help
 ```
@@ -323,7 +327,7 @@ authwatch.sh --source stdin --output stdout --alert-dry-run < sample.log
 # Detection only, no email (still journals FINDING lines)
 authwatch.sh --no-alerts
 
-# Check the Brevo settings
+# Check the shared Brevo delivery command
 authwatch.sh --test-alert
 
 # Non-standard per-user key directory
@@ -405,8 +409,9 @@ flowchart TD
     F --> J["journal FINDING line"]
     F --> C{"cooldown / hourly cap"}
     C -->|suppressed| X["journal only"]
-    C -->|pass| Y["Brevo email"]
-    Y --> Z["/var/log/authwatch-alerts.log"]
+    C -->|pass| Y["brevo-alert --subject"]
+    Y -->|send| M["Brevo email"]
+    Y --> Z["/var/log/brevo-alert.log"]
 ```
 
 ### Startup order
@@ -416,7 +421,7 @@ flowchart TD
    of `/etc/authwatch.conf`, sources it (missing config is allowed), restores
    CLI options, and rejects invalid numbers.
 3. `init_alerting` — sets the host name and disables email with a warning if
-   credentials or `curl`/`jq` are missing.
+   the shared `brevo-alert` command is missing (`--alert-dry-run` is exempt).
 4. `ensure_state_dir` / `ensure_log_file` — `700`/`640` permissions.
 5. `acquire_lock` — `flock` on `/run/authwatch.lock`; a second instance
    exits instead of running twice (the old `pidof` check was racy).
@@ -456,8 +461,8 @@ same user do not re-fork `ssh-keygen`.
 ## Behaviour changes from the old scripts
 
 - **Alerting added** — brute force, success-after-failures, username probing,
-  unknown keys, new addresses and root logins, delivered over Brevo with
-  cooldown and rate limiting.
+  unknown keys, new addresses and root logins, delivered through the shared
+  `brevo-alert` command with cooldown and rate limiting here.
 - **One script instead of two**, selected with `--source`. `auto` prefers the
   journal on systemd hosts.
 - **`invalid user` bug fixed**: `Failed password for invalid user admin` used to
@@ -503,7 +508,9 @@ Records live in the journal, so retention is controlled by journald
 - `Storage=persistent` keeps records across reboots; `volatile` loses them.
 - `NEW_IP` baselines and cooldowns are separate, in `/var/lib/authwatch/`.
 
-The alert log needs the logrotate rule shown under Alert delivery.
+Shared delivery logs are rotated by `/etc/logrotate.d/brevo-alert` (installed
+with the `brevo-alert` repo). No restart is needed after rotation because each
+write reopens the log.
 
 ### Flat-file mode
 
@@ -530,10 +537,11 @@ No restart is needed because each record reopens the audit file for append.
 | --- | --- |
 | `no usable event source found` | No `journalctl` and no `/var/log/auth.log`/`secure`; pass `--source`. |
 | `no SSH or logind units found in the journal` | Unusual unit names; check `systemctl list-units | grep -E 'ssh|logind'`. |
-| `alerting disabled: ... must be set` | Brevo credentials missing in `/etc/authwatch.conf`. |
-| `alerting disabled: curl/jq not found` | Install the dependency. |
-| `test alert delivery failed` | API key, verified sender, or network; see the alert log. |
-| `config ... has insecure mode` / ownership error | `chown root:root /etc/authwatch.conf && chmod 600 /etc/authwatch.conf`. |
+| `alerting disabled: shared delivery command 'brevo-alert' not found...` | Install `brevo-alert` and keep `/usr/local/bin` on `PATH`. |
+| `delivery failed: ... (brevo-alert rc=2)` | Invalid/missing `/etc/brevo-alert/brevo.env` or usage error; run `sudo brevo-alert --test --dry-run`. |
+| `delivery failed: ... (brevo-alert rc=1)` | API key, verified sender, or network; see `/var/log/brevo-alert.log`. |
+| `test alert delivery failed` | Shared test failed; inspect `sudo brevo-alert --test` and `/var/log/brevo-alert.log`. |
+| `config ... has insecure mode` / ownership error | `chown root:root /etc/authwatch.conf && chmod 600 /etc/authwatch.conf` (same for the shared config, owned by `brevo-alert`). |
 | Finding in journal but no email | Cooldown, hourly cap (WARNING only), `--no-alerts` or `--alert-dry-run`. |
 | `another instance is already running` | Stale service plus a manual run; stop one. |
 | `KeyHash: N/A` on every login | Key file location not covered; add `--key-dir`. |
@@ -541,7 +549,8 @@ No restart is needed because each record reopens the audit file for append.
 ### Testing
 
 The offline suite uses `--source stdin --alert-dry-run --no-lock`, temporary
-config/state paths, and never sends email:
+config/state paths, a stub `brevo-alert` supplied through `BREVO_ALERT_BIN`,
+and never sends email:
 
 ```bash
 ./tests/run-tests.sh
@@ -549,9 +558,9 @@ config/state paths, and never sends email:
 
 It covers parsing, brute force, success-after-failures, username enumeration,
 root logins, known/unknown keys, new-address baselines, in-run and persisted
-cooldowns, dry-run state isolation, missing config and the test-alert path. The
-script is also safe to `source`: `main` only runs when executed directly
-(`BASH_SOURCE[0] == $0`).
+cooldowns, dry-run state isolation, missing config, shared delivery arguments
+and the test-alert path. The script is also safe to `source`: `main` only runs
+when executed directly (`BASH_SOURCE[0] == $0`).
 
 ## Limitations
 
@@ -570,12 +579,15 @@ script is also safe to `source`: `main` only runs when executed directly
   `AuthorizedKeysCommand`, a chroot, or a custom `AuthorizedKeysFile` outside the
   searched paths can be reported as `key-unknown`; add its directory with
   `--key-dir`.
-- **Synchronous delivery** can pause parsing for up to 20 s per email; journald
-  buffers auth events, so nothing is lost, but detection is delayed.
+- **Synchronous delivery** can pause parsing while `brevo-alert` runs; it caps
+  each request at 20 s (5 s connect timeout) and retries twice, so a network
+  outage can delay detection by about a minute. journald buffers auth events,
+  so nothing is lost, but alerts are delayed.
 - Linux-oriented: relies on `getent`, `flock`, `journalctl`/log files, and
   `stat -c` (with a BSD `stat -f` fallback). On a non-Linux host it warns and
   skips the lock, which is fine for `--source stdin` testing only.
 - `systemd-logind` emits `New session` for SSH logins too, so a remote login
   produces both an `SSH` and a `LOGIN` record.
 - Alert emails reveal usernames, source IPs and login times. Journal access is
-  governed by journald; config and state are root-only.
+  governed by journald; authwatch config/state and the shared
+  `/etc/brevo-alert/brevo.env` are root-only.

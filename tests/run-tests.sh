@@ -17,7 +17,7 @@ readonly MONITOR="${SCRIPT_DIR}/../authwatch.sh"
 readonly TMP
 readonly CONFIG="${TMP}/config.conf"
 readonly STATE="${TMP}/state"
-readonly ALERT_LOG="${TMP}/alerts.log"
+readonly STUB_BIN="${TMP}/bin"
 
 FAILURES=0
 TESTS=0
@@ -30,6 +30,42 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Offline stand-in for the shared brevo-alert command.
+mkdir -p "$STUB_BIN"
+cat > "$STUB_BIN/brevo-alert" <<'EOF'
+#!/usr/bin/env bash
+set -u
+subject=""
+mode="send"
+dry_run=0
+while (( $# )); do
+    case "$1" in
+        --subject) subject=$2; shift 2 ;;
+        --dry-run) dry_run=1; shift ;;
+        --test) mode="test"; shift ;;
+        --config) shift 2 ;;
+        *) echo "stub brevo-alert: unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+host=$(hostname -s 2>/dev/null || uname -n)
+host=${host%%.*}
+if [[ $mode == test ]]; then
+    subject="[$host] brevo-alert delivery test"
+    body="Test message from brevo-alert on $host.
+If you received this, the shared Brevo delivery settings work."
+else
+    body=$(cat)
+fi
+if (( dry_run )); then
+    printf '%s\n' "--- DRY RUN: email not sent ---"
+    printf 'To: %s\nSubject: %s\n\n%s\n' "admin@example.com" "$subject" "$body"
+else
+    printf 'stub brevo-alert: sent %s\n' "$subject"
+fi
+EOF
+chmod 755 "$STUB_BIN/brevo-alert"
+export BREVO_ALERT_BIN="$STUB_BIN/brevo-alert"
+
 run_monitor() {
     local config=${1:-$CONFIG}
 
@@ -40,17 +76,11 @@ run_monitor() {
         --no-lock \
         --config "$config" \
         --state-dir "$STATE" \
-        --alert-log "$ALERT_LOG" \
         --log-file "${TMP}/audit.log" 2>&1
 }
 
 write_config() {
     cat >"$CONFIG" <<'EOF'
-BREVO_API_KEY=""
-SENDER_EMAIL="alerts@example.com"
-SENDER_NAME="test"
-RECIPIENT_EMAIL="admin@example.com"
-
 BRUTE_IP_COUNT=3
 BRUTE_IP_WINDOW=300
 FAILS_BEFORE_SUCCESS=2
@@ -241,7 +271,7 @@ test_critical_bypasses_cap() {
     check "critical finding still reported" "severity=CRITICAL rule=root-login"
     check "critical email bypasses the cap" \
         "Subject: [${HOST_SHORT}] CRITICAL authwatch: root logged in with password"
-    check_count "warning and critical both emailed" "--- ALERT (dry run)" 2
+    check_count "warning and critical both emailed" "--- DRY RUN: email not sent" 2
 }
 
 test_unknown_key() {
@@ -259,7 +289,7 @@ test_unknown_key() {
         "Dec 14 06:30:01 host sshd[1]: Accepted publickey for alice from 203.0.113.5 port 1 ssh2: ED25519 ${known}" \
         "Dec 14 06:30:02 host sshd[1]: Accepted publickey for alice from 203.0.113.5 port 2 ssh2: ED25519 ${unknown}" \
         | bash "$MONITOR" --source stdin --output stdout --alert-dry-run --no-lock \
-            --config "$CONFIG" --state-dir "$STATE" --alert-log "$ALERT_LOG" \
+            --config "$CONFIG" --state-dir "$STATE" \
             --key-dir "$keydir" 2>&1)
     check "known key resolves" "KeyHash: 256 SHA256:"
     check "unknown key detection" "rule=key-unknown"
@@ -386,7 +416,7 @@ test_critical_does_not_consume_cap() {
         | run_monitor "${TMP}/config-cap.conf")
     check "warning email still sent after critical" \
         "Subject: [${HOST_SHORT}] WARNING authwatch: 3 failed attempts from 192.0.2.9"
-    check_count "critical and warning both emailed" "--- ALERT (dry run)" 2
+    check_count "critical and warning both emailed" "--- DRY RUN: email not sent" 2
 }
 
 test_zero_threshold_rejected() {
@@ -469,8 +499,8 @@ test_cooldown_persists() {
         >"$fixture"
 
     OUT=$(run_monitor <"$fixture")
-    check "cooldown limits a burst to one email" "--- ALERT (dry run)"
-    check_count "cooldown emails once within a run" "--- ALERT (dry run)" 1
+    check "cooldown limits a burst to one email" "--- DRY RUN: email not sent"
+    check_count "cooldown emails once within a run" "--- DRY RUN: email not sent" 1
 
     # Seed a persisted cooldown and replay: the finding stays, the email does not.
     mkdir -p "$STATE"
@@ -478,7 +508,7 @@ test_cooldown_persists() {
         >"${STATE}/cooldowns.tsv"
     OUT=$(run_monitor <"$fixture")
     check "persisted cooldown keeps the finding" "rule=brute-force-ip"
-    check_absent "persisted cooldown suppresses the email" "--- ALERT (dry run)"
+    check_absent "persisted cooldown suppresses the email" "--- DRY RUN: email not sent"
 }
 
 test_missing_config() {
@@ -494,8 +524,8 @@ test_missing_config() {
 test_test_alert() {
     OUT=$(bash "$MONITOR" --test-alert --alert-dry-run \
         --config "${TMP}/does-not-exist.conf" 2>&1)
-    check "test alert prints an email" "Subject: [${HOST_SHORT}] authwatch test"
-    check "test alert states the config" "Brevo settings"
+    check "test alert prints an email" "Subject: [${HOST_SHORT}] brevo-alert delivery test"
+    check "test alert uses shared delivery" "Test message from brevo-alert"
 }
 
 main() {
